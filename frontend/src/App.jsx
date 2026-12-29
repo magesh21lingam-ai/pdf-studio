@@ -1,27 +1,76 @@
-import { useEffect, useState } from 'react'
-import { FileText, FolderOpen, Layers, PanelLeft } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import PdfCanvasView from './components/PdfCanvasView'
+import ThumbnailSidebar from './components/ThumbnailSidebar'
+import Toolbar from './components/Toolbar'
+import {
+  destroyPdfDocument,
+  extractDocumentText,
+  loadPdfDocument,
+} from './lib/pdfViewer'
 
-const HEALTH_BADGES = {
-  checking: {
-    dot: 'bg-amber-400',
-    text: 'text-slate-500',
-    label: 'API checking...',
-  },
-  online: {
-    dot: 'bg-emerald-500',
-    text: 'text-emerald-700',
-    label: 'API ok',
-  },
-  offline: {
-    dot: 'bg-rose-400',
-    text: 'text-slate-500',
-    label: 'API offline',
-  },
+const MIN_SCALE = 0.25
+const MAX_SCALE = 4.0
+const SCALE_STEP = 0.25
+
+function clampScale(value) {
+  return Math.min(MAX_SCALE, Math.max(MIN_SCALE, Number(value.toFixed(2))))
+}
+
+function findMatches(pagesText, rawQuery) {
+  const query = rawQuery.trim().toLowerCase()
+  if (!query || pagesText.length === 0) {
+    return { matches: [], pageMatchCounts: {} }
+  }
+
+  const matches = []
+  const pageMatchCounts = {}
+
+  for (let index = 0; index < pagesText.length; index += 1) {
+    const pageNumber = index + 1
+    const haystack = pagesText[index].toLowerCase()
+    let position = 0
+    let pageCount = 0
+
+    while (true) {
+      const foundAt = haystack.indexOf(query, position)
+      if (foundAt === -1) {
+        break
+      }
+      matches.push({ pageNumber, offset: foundAt })
+      pageCount += 1
+      position = foundAt + query.length
+    }
+
+    if (pageCount > 0) {
+      pageMatchCounts[pageNumber] = pageCount
+    }
+  }
+
+  return { matches, pageMatchCounts }
 }
 
 function App() {
-  const [healthStatus, setHealthStatus] = useState('checking')
+  const fileInputRef = useRef(null)
+  const pdfDocumentRef = useRef(null)
+  const loadRequestIdRef = useRef(0)
 
+  const [theme, setTheme] = useState('light')
+  const [healthStatus, setHealthStatus] = useState('checking')
+  const [fileName, setFileName] = useState('')
+  const [pdfBytes, setPdfBytes] = useState(null)
+  const [pdfDocument, setPdfDocument] = useState(null)
+  const [numPages, setNumPages] = useState(0)
+  const [currentPage, setCurrentPage] = useState(1)
+  const [scale, setScale] = useState(1)
+  const [fitWidth, setFitWidth] = useState(true)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [pagesText, setPagesText] = useState([])
+  const [isExtractingText, setIsExtractingText] = useState(false)
+  const [activeMatchIndex, setActiveMatchIndex] = useState(0)
+  const [isLoadingDocument, setIsLoadingDocument] = useState(false)
+  const [loadError, setLoadError] = useState('')
+
+  // Preserve backend /api/health status indicator in the toolbar.
   useEffect(() => {
     const controller = new AbortController()
 
@@ -43,64 +92,216 @@ function App() {
     return () => controller.abort()
   }, [])
 
-  const badge = HEALTH_BADGES[healthStatus]
+  // Release any active pdf.js document on unmount.
+  useEffect(() => {
+    return () => {
+      if (pdfDocumentRef.current) {
+        destroyPdfDocument(pdfDocumentRef.current)
+        pdfDocumentRef.current = null
+      }
+    }
+  }, [])
+
+  // Extract searchable page text incrementally when a PDF is loaded.
+  useEffect(() => {
+    if (!pdfDocument) {
+      return undefined
+    }
+
+    const controller = new AbortController()
+
+    extractDocumentText(pdfDocument, controller.signal)
+      .then((extracted) => {
+        if (!controller.signal.aborted) {
+          setPagesText(extracted)
+          setIsExtractingText(false)
+        }
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) {
+          console.error('Text extraction failed:', error)
+          setIsExtractingText(false)
+        }
+      })
+
+    return () => controller.abort()
+  }, [pdfDocument])
+
+  const openFile = useCallback(async (file) => {
+    if (!file) {
+      return
+    }
+
+    const requestId = loadRequestIdRef.current + 1
+    loadRequestIdRef.current = requestId
+
+    setIsLoadingDocument(true)
+    setLoadError('')
+
+    try {
+      const loaded = await loadPdfDocument(file)
+
+      if (loadRequestIdRef.current !== requestId) {
+        await destroyPdfDocument(loaded.pdfDocument)
+        return
+      }
+
+      const previousDocument = pdfDocumentRef.current
+      pdfDocumentRef.current = loaded.pdfDocument
+
+      // Keep raw PDF bytes in state so later organize/annotate tools can modify them cleanly.
+      setPdfBytes(loaded.bytes)
+      setPdfDocument(loaded.pdfDocument)
+      setFileName(file.name)
+      setNumPages(loaded.numPages)
+      setCurrentPage(1)
+      setFitWidth(true)
+      setSearchQuery('')
+      setPagesText([])
+      setIsExtractingText(true)
+      setActiveMatchIndex(0)
+
+      if (previousDocument && previousDocument !== loaded.pdfDocument) {
+        await destroyPdfDocument(previousDocument)
+      }
+    } catch (error) {
+      if (loadRequestIdRef.current === requestId) {
+        setLoadError(error?.message || 'Unable to open PDF file.')
+      }
+    } finally {
+      if (loadRequestIdRef.current === requestId) {
+        setIsLoadingDocument(false)
+      }
+    }
+  }, [])
+
+  const { matches, pageMatchCounts } = useMemo(
+    () => findMatches(pagesText, searchQuery),
+    [pagesText, searchQuery],
+  )
+
+  function handleSearchChange(nextQuery) {
+    setSearchQuery(nextQuery)
+    setActiveMatchIndex(0)
+    const { matches: nextMatches } = findMatches(pagesText, nextQuery)
+    if (nextMatches.length > 0) {
+      setCurrentPage(nextMatches[0].pageNumber)
+    }
+  }
+
+  function handleFileInputChange(event) {
+    const selectedFile = event.target.files?.[0]
+    if (selectedFile) {
+      openFile(selectedFile)
+    }
+    event.target.value = ''
+  }
+
+  function handlePageChange(nextPage) {
+    if (!numPages) {
+      return
+    }
+    setCurrentPage(Math.min(Math.max(nextPage, 1), numPages))
+  }
+
+  function handleZoomIn() {
+    setFitWidth(false)
+    setScale((prev) => clampScale(prev + SCALE_STEP))
+  }
+
+  function handleZoomOut() {
+    setFitWidth(false)
+    setScale((prev) => clampScale(prev - SCALE_STEP))
+  }
+
+  function handleFitWidth() {
+    setFitWidth(true)
+  }
+
+  const handleComputedScale = useCallback((computed) => {
+    setScale(computed)
+  }, [])
+
+  function handlePrevMatch() {
+    if (matches.length === 0) {
+      return
+    }
+    const prevIndex = (activeMatchIndex - 1 + matches.length) % matches.length
+    setActiveMatchIndex(prevIndex)
+    setCurrentPage(matches[prevIndex].pageNumber)
+  }
+
+  function handleNextMatch() {
+    if (matches.length === 0) {
+      return
+    }
+    const nextIndex = (activeMatchIndex + 1) % matches.length
+    setActiveMatchIndex(nextIndex)
+    setCurrentPage(matches[nextIndex].pageNumber)
+  }
 
   return (
-    <div className="flex h-screen flex-col bg-slate-100 text-slate-900">
-      <header className="flex h-12 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-4">
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 font-semibold tracking-tight text-slate-900">
-            <FileText className="h-5 w-5 text-indigo-600" />
-            <span className="text-sm">PDF Studio</span>
-          </div>
-          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-500">
-            Phase 1
-          </span>
+    <div className={theme === 'dark' ? 'dark' : ''}>
+      <div
+        className="flex h-screen flex-col bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100"
+        data-has-bytes={pdfBytes ? 'true' : 'false'}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="application/pdf,.pdf"
+          onChange={handleFileInputChange}
+          className="hidden"
+          aria-label="Open PDF file"
+        />
+
+        <Toolbar
+          fileName={fileName}
+          hasDocument={Boolean(pdfDocument)}
+          currentPage={currentPage}
+          numPages={numPages}
+          scale={scale}
+          fitWidth={fitWidth}
+          searchQuery={searchQuery}
+          matchCount={matches.length}
+          activeMatchIndex={activeMatchIndex}
+          isSearching={isExtractingText && searchQuery.trim().length > 0}
+          healthStatus={healthStatus}
+          theme={theme}
+          onRequestOpenFile={() => fileInputRef.current?.click()}
+          onPageChange={handlePageChange}
+          onZoomIn={handleZoomIn}
+          onZoomOut={handleZoomOut}
+          onFitWidth={handleFitWidth}
+          onSearchChange={handleSearchChange}
+          onPrevMatch={handlePrevMatch}
+          onNextMatch={handleNextMatch}
+          onToggleTheme={() =>
+            setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
+          }
+        />
+
+        <div className="flex min-h-0 flex-1">
+          <ThumbnailSidebar
+            pdfDocument={pdfDocument}
+            numPages={numPages}
+            currentPage={currentPage}
+            onSelectPage={handlePageChange}
+          />
+
+          <PdfCanvasView
+            pdfDocument={pdfDocument}
+            currentPage={currentPage}
+            scale={scale}
+            fitWidth={fitWidth}
+            pageMatchCount={pageMatchCounts[currentPage] ?? 0}
+            isLoadingDocument={isLoadingDocument}
+            errorMessage={loadError}
+            onDropFile={openFile}
+            onRequestOpenFile={() => fileInputRef.current?.click()}
+            onComputedScale={handleComputedScale}
+          />
         </div>
-
-        <div className="flex items-center gap-2.5">
-          <button
-            type="button"
-            disabled
-            className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-400"
-          >
-            <FolderOpen className="h-3.5 w-3.5" />
-            Open PDF
-          </button>
-
-          <div
-            className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium"
-            title="Backend /api/health status"
-          >
-            <span className={`h-2 w-2 rounded-full ${badge.dot}`} />
-            <span className={badge.text}>{badge.label}</span>
-          </div>
-        </div>
-      </header>
-
-      <div className="flex min-h-0 flex-1">
-        <aside className="flex w-60 shrink-0 flex-col border-r border-slate-200 bg-white">
-          <div className="flex h-10 items-center gap-2 border-b border-slate-100 px-3 text-xs font-semibold uppercase tracking-wider text-slate-500">
-            <PanelLeft className="h-3.5 w-3.5" />
-            <span>Pages</span>
-          </div>
-          <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-xs text-slate-400">
-            <Layers className="mb-2 h-6 w-6 text-slate-300" />
-            <p>Sidebar placeholder</p>
-          </div>
-        </aside>
-
-        <main className="flex flex-1 items-center justify-center overflow-auto p-8">
-          <div className="flex max-w-sm flex-col items-center rounded-xl border border-dashed border-slate-300 bg-white/80 px-8 py-12 text-center shadow-xs">
-            <FileText className="mb-3 h-10 w-10 text-slate-300" />
-            <h1 className="text-sm font-semibold text-slate-700">
-              Main Canvas Area
-            </h1>
-            <p className="mt-1 text-xs text-slate-500">
-              PDF Studio Phase 1 shell ready.
-            </p>
-          </div>
-        </main>
       </div>
     </div>
   )
