@@ -1,0 +1,11 @@
+.env
+.venv/
+backend/.venv/
+__pycache__/
+*.pyc
+*.db
+node_modules/
+dist/
+backend/storage/*
+!backend/storage/.gitkeep
+.DS_Store
