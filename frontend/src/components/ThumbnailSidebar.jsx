@@ -7,13 +7,15 @@ const TARGET_THUMB_WIDTH = 140
 function ThumbnailItem({
   pdfDocument,
   pageNumber,
-  isActive,
+  isPrimary,
+  isPaired,
+  isSidebarOpen,
   scrollRootRef,
   onSelectPage,
 }) {
   const itemRef = useRef(null)
   const canvasRef = useRef(null)
-  const [isVisible, setIsVisible] = useState(false)
+  const [isIntersecting, setIsIntersecting] = useState(false)
   const [isRendered, setIsRendered] = useState(false)
 
   useEffect(() => {
@@ -26,7 +28,7 @@ function ThumbnailItem({
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          setIsVisible(entry.isIntersecting)
+          setIsIntersecting(entry.isIntersecting)
           if (!entry.isIntersecting) {
             setIsRendered(false)
           }
@@ -44,10 +46,12 @@ function ThumbnailItem({
   }, [scrollRootRef])
 
   useEffect(() => {
-    if (isActive && itemRef.current) {
+    if (isPrimary && isSidebarOpen && itemRef.current) {
       itemRef.current.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
     }
-  }, [isActive])
+  }, [isPrimary, isSidebarOpen])
+
+  const shouldRender = isIntersecting && isSidebarOpen
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -55,8 +59,8 @@ function ThumbnailItem({
       return undefined
     }
 
-    if (!isVisible) {
-      // Release off-screen bitmap memory to keep large PDFs light on 8 GB RAM.
+    if (!shouldRender) {
+      // Release off-screen or collapsed bitmap memory to keep large PDFs light on 8 GB RAM.
       canvas.width = 0
       canvas.height = 0
       return undefined
@@ -101,28 +105,30 @@ function ThumbnailItem({
         renderHandle.cancel()
       }
     }
-  }, [pdfDocument, pageNumber, isVisible])
+  }, [pdfDocument, pageNumber, shouldRender])
 
   return (
     <button
       ref={itemRef}
       type="button"
       onClick={() => onSelectPage(pageNumber)}
-      aria-current={isActive ? 'page' : undefined}
+      aria-current={isPrimary ? 'page' : undefined}
       className={`group flex w-full cursor-pointer flex-col items-center gap-1.5 rounded-lg border p-2 text-center transition ${
-        isActive
-          ? 'border-indigo-500 bg-indigo-50/70 ring-2 ring-indigo-500/30 dark:border-indigo-400 dark:bg-indigo-950/50 dark:ring-indigo-400/30'
-          : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700 dark:hover:bg-slate-800/80'
+        isPrimary
+          ? 'border-indigo-500 bg-indigo-50/80 ring-2 ring-indigo-500/35 dark:border-indigo-400 dark:bg-indigo-950/60 dark:ring-indigo-400/35'
+          : isPaired
+            ? 'border-indigo-300 bg-indigo-50/35 ring-1 ring-indigo-300/60 dark:border-indigo-700 dark:bg-indigo-950/30 dark:ring-indigo-700/50'
+            : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700 dark:hover:bg-slate-800/80'
       }`}
     >
       <div className="relative flex min-h-40 w-full items-center justify-center overflow-hidden rounded border border-slate-200 bg-slate-100 dark:border-slate-700 dark:bg-slate-800">
         <canvas
           ref={canvasRef}
           className={`max-w-full bg-white shadow-xs transition-opacity duration-150 ${
-            isRendered ? 'opacity-100' : 'opacity-0'
+            isRendered && shouldRender ? 'opacity-100' : 'opacity-0'
           }`}
         />
-        {!isRendered && (
+        {(!isRendered || !shouldRender) && (
           <span className="absolute text-[11px] font-medium text-slate-400 dark:text-slate-500">
             Page {pageNumber}
           </span>
@@ -131,9 +137,11 @@ function ThumbnailItem({
 
       <span
         className={`rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums ${
-          isActive
+          isPrimary
             ? 'bg-indigo-600 text-white dark:bg-indigo-500'
-            : 'text-slate-600 dark:text-slate-400'
+            : isPaired
+              ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/70 dark:text-indigo-200'
+              : 'text-slate-600 dark:text-slate-400'
         }`}
       >
         {pageNumber}
@@ -143,9 +151,11 @@ function ThumbnailItem({
 }
 
 function ThumbnailSidebar({
+  isOpen,
   pdfDocument,
   numPages,
   currentPage,
+  spread,
   onSelectPage,
 }) {
   const scrollRootRef = useRef(null)
@@ -156,8 +166,15 @@ function ThumbnailSidebar({
   )
 
   return (
-    <aside className="flex w-52 shrink-0 flex-col border-r border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-900/90">
-      <div className="flex h-9 shrink-0 items-center justify-between border-b border-slate-200 px-3 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:text-slate-400">
+    <aside
+      aria-hidden={!isOpen}
+      className={`flex shrink-0 flex-col overflow-hidden bg-slate-50 transition-[width,opacity] duration-200 dark:bg-slate-900/90 ${
+        isOpen
+          ? 'w-52 border-r border-slate-200 opacity-100 dark:border-slate-800'
+          : 'pointer-events-none w-0 border-r-0 opacity-0'
+      }`}
+    >
+      <div className="flex h-9 w-52 shrink-0 items-center justify-between border-b border-slate-200 px-3 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:text-slate-400">
         <span className="flex items-center gap-1.5">
           <PanelLeft className="h-3.5 w-3.5" />
           Pages
@@ -171,7 +188,7 @@ function ThumbnailSidebar({
 
       <div
         ref={scrollRootRef}
-        className="flex-1 space-y-2.5 overflow-y-auto p-3"
+        className="w-52 flex-1 space-y-2.5 overflow-y-auto p-3"
       >
         {!pdfDocument || numPages === 0 ? (
           <div className="flex h-full flex-col items-center justify-center p-4 text-center text-xs text-slate-400 dark:text-slate-500">
@@ -184,7 +201,11 @@ function ThumbnailSidebar({
               key={pageNumber}
               pdfDocument={pdfDocument}
               pageNumber={pageNumber}
-              isActive={pageNumber === currentPage}
+              isPrimary={pageNumber === currentPage}
+              isPaired={
+                pageNumber !== currentPage && spread.includes(pageNumber)
+              }
+              isSidebarOpen={isOpen}
               scrollRootRef={scrollRootRef}
               onSelectPage={onSelectPage}
             />

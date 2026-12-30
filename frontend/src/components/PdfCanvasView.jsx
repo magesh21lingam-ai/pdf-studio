@@ -1,8 +1,36 @@
-import { useEffect, useRef, useState } from 'react'
-import { FileText, FolderOpen, Upload } from 'lucide-react'
-import { getPageBaseSize, renderPageToCanvas } from '../lib/pdfViewer'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ChevronLeft,
+  ChevronRight,
+  FileText,
+  FolderOpen,
+  Maximize,
+  Minimize2,
+  MoveHorizontal,
+  Pause,
+  Play,
+  Square,
+  Upload,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react'
+import {
+  getPageBaseSize,
+  getVisibleSpread,
+  renderPageToCanvas,
+} from '../lib/pdfViewer'
 
-const CANVAS_HORIZONTAL_PADDING = 48
+const NORMAL_PADDING_PX = 16 // p-2 (8px * 2)
+const FULLSCREEN_PADDING_PX = 8 // p-1 (4px * 2)
+const SPREAD_GUTTER_WIDTH = 6 // slim spine border + frame padding in Book mode
+const FIT_ROUNDING_MARGIN = 4
+const MIN_SCALE = 0.2
+const MAX_SCALE = 4.0
+const IDLE_HIDE_DELAY_MS = 2500
+
+function clampFitScale(value) {
+  return Math.min(MAX_SCALE, Math.max(MIN_SCALE, Number(value.toFixed(4))))
+}
 
 function isPdfFile(file) {
   if (!file) {
@@ -13,24 +41,170 @@ function isPdfFile(file) {
   )
 }
 
+function PageCanvasSlot({
+  pdfDocument,
+  pageNumber,
+  scale,
+  position,
+  onError,
+}) {
+  const canvasRef = useRef(null)
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!pdfDocument || !canvas || !pageNumber) {
+      return undefined
+    }
+
+    let cancelled = false
+
+    const renderHandle = renderPageToCanvas({
+      pdfDocument,
+      pageNumber,
+      canvas,
+      scale,
+    })
+
+    renderHandle.promise
+      .then((completed) => {
+        if (!cancelled && completed) {
+          onError('')
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          onError(error?.message || `Failed to render page ${pageNumber}.`)
+        }
+      })
+
+    return () => {
+      cancelled = true
+      renderHandle.cancel()
+    }
+  }, [pdfDocument, pageNumber, scale, onError])
+
+  const frameClass =
+    position === 'left'
+      ? 'relative overflow-hidden rounded-l-sm bg-white shadow-[-2px_0_6px_rgba(15,23,42,0.12)] dark:shadow-[-2px_0_8px_rgba(0,0,0,0.45)]'
+      : position === 'right'
+        ? 'relative overflow-hidden rounded-r-sm bg-white shadow-[2px_0_6px_rgba(15,23,42,0.12)] dark:shadow-[2px_0_8px_rgba(0,0,0,0.45)]'
+        : 'relative overflow-hidden rounded-md border border-slate-300 bg-white shadow-md dark:border-slate-700'
+
+  return (
+    <div className={frameClass}>
+      <canvas ref={canvasRef} className="block bg-white" />
+      {position === 'left' && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 right-0 w-5 bg-gradient-to-l from-slate-900/15 to-transparent dark:from-slate-950/35"
+        />
+      )}
+      {position === 'right' && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 left-0 w-5 bg-gradient-to-r from-slate-900/15 to-transparent dark:from-slate-950/35"
+        />
+      )}
+    </div>
+  )
+}
+
 function PdfCanvasView({
   pdfDocument,
+  numPages,
   currentPage,
+  viewMode,
+  showCoverPage,
+  fitMode,
   scale,
-  fitWidth,
-  pageMatchCount,
+  isFullscreen,
+  fullscreenSession,
+  pageMatchCounts,
+  speechSupported,
+  speechStatus,
+  speechPage,
+  speechChunkIndex,
+  speechChunkTotal,
+  speechNotice,
+  isOcrRunning,
+  ocrProgress,
   isLoadingDocument,
   errorMessage,
   onDropFile,
   onRequestOpenFile,
   onComputedScale,
+  onPrevSpread,
+  onNextSpread,
+  onFitPage,
+  onFitWidth,
+  onZoomIn,
+  onZoomOut,
+  onSpeechTogglePlay,
+  onSpeechStop,
+  onExitFullscreen,
 }) {
   const containerRef = useRef(null)
-  const canvasRef = useRef(null)
-  const [containerWidth, setContainerWidth] = useState(0)
-  const [baseWidth, setBaseWidth] = useState(0)
+  const idleTimerRef = useRef(null)
+  const isHoveringPillRef = useRef(false)
+
+  const [containerSize, setContainerSize] = useState({ width: 0, height: 0 })
+  const [spreadMetrics, setSpreadMetrics] = useState({
+    key: '',
+    totalW: 0,
+    maxH: 0,
+  })
   const [isDragging, setIsDragging] = useState(false)
   const [renderError, setRenderError] = useState('')
+  const [hiddenSession, setHiddenSession] = useState(0)
+
+  const controlsVisible = !isFullscreen || hiddenSession !== fullscreenSession
+
+  const spread = useMemo(
+    () => getVisibleSpread(currentPage, numPages, viewMode, showCoverPage),
+    [currentPage, numPages, viewMode, showCoverPage],
+  )
+  const spreadKey = spread.join('-')
+
+  const clearIdleTimer = useCallback(() => {
+    if (idleTimerRef.current !== null) {
+      window.clearTimeout(idleTimerRef.current)
+      idleTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleIdleHide = useCallback(() => {
+    clearIdleTimer()
+    if (!isFullscreen || isHoveringPillRef.current) {
+      return
+    }
+    idleTimerRef.current = window.setTimeout(() => {
+      setHiddenSession(fullscreenSession)
+      idleTimerRef.current = null
+    }, IDLE_HIDE_DELAY_MS)
+  }, [isFullscreen, fullscreenSession, clearIdleTimer])
+
+  const revealControls = useCallback(() => {
+    setHiddenSession(0)
+    scheduleIdleHide()
+  }, [scheduleIdleHide])
+
+  useEffect(() => {
+    if (!isFullscreen) {
+      clearIdleTimer()
+      return undefined
+    }
+
+    idleTimerRef.current = window.setTimeout(() => {
+      if (!isHoveringPillRef.current) {
+        setHiddenSession(fullscreenSession)
+      }
+      idleTimerRef.current = null
+    }, IDLE_HIDE_DELAY_MS)
+
+    return () => {
+      clearIdleTimer()
+    }
+  }, [isFullscreen, fullscreenSession, clearIdleTimer])
 
   useEffect(() => {
     const container = containerRef.current
@@ -38,29 +212,42 @@ function PdfCanvasView({
       return undefined
     }
 
-    const updateWidth = () => {
-      setContainerWidth(container.clientWidth)
+    const updateSize = () => {
+      setContainerSize({
+        width: container.clientWidth,
+        height: container.clientHeight,
+      })
     }
 
-    updateWidth()
-    const observer = new ResizeObserver(updateWidth)
+    updateSize()
+    const observer = new ResizeObserver(updateSize)
     observer.observe(container)
 
     return () => observer.disconnect()
   }, [])
 
   useEffect(() => {
-    if (!pdfDocument || !currentPage) {
+    if (!pdfDocument || spread.length === 0) {
       return undefined
     }
 
     let cancelled = false
 
-    getPageBaseSize(pdfDocument, currentPage)
-      .then((size) => {
-        if (!cancelled) {
-          setBaseWidth(size.width)
+    Promise.all(spread.map((pageNum) => getPageBaseSize(pdfDocument, pageNum)))
+      .then((sizes) => {
+        if (cancelled) {
+          return
         }
+        const totalW = sizes.reduce((sum, item) => sum + item.width, 0)
+        const maxH = sizes.reduce(
+          (maxHeight, item) => Math.max(maxHeight, item.height),
+          0,
+        )
+        setSpreadMetrics({
+          key: spreadKey,
+          totalW,
+          maxH,
+        })
       })
       .catch((error) => {
         if (!cancelled) {
@@ -71,54 +258,46 @@ function PdfCanvasView({
     return () => {
       cancelled = true
     }
-  }, [pdfDocument, currentPage])
+  }, [pdfDocument, spread, spreadKey])
 
-  const effectiveScale =
-    fitWidth && pdfDocument && containerWidth > 0 && baseWidth > 0
-      ? Math.max(
-          0.25,
-          Math.min(4, (containerWidth - CANVAS_HORIZONTAL_PADDING) / baseWidth),
-        )
-      : scale
+  const hasReadyMetrics =
+    Boolean(pdfDocument) &&
+    spreadMetrics.key === spreadKey &&
+    spreadMetrics.totalW > 0 &&
+    spreadMetrics.maxH > 0 &&
+    containerSize.width > 0 &&
+    containerSize.height > 0
+
+  let effectiveScale = scale
+  if (hasReadyMetrics && fitMode !== 'manual') {
+    const outerPadding = isFullscreen ? FULLSCREEN_PADDING_PX : NORMAL_PADDING_PX
+    const gutter = spread.length === 2 ? SPREAD_GUTTER_WIDTH : 0
+    const availableW = Math.max(
+      120,
+      containerSize.width - outerPadding - gutter - FIT_ROUNDING_MARGIN,
+    )
+    const availableH = Math.max(
+      120,
+      containerSize.height - outerPadding - FIT_ROUNDING_MARGIN,
+    )
+
+    if (fitMode === 'fit-page') {
+      effectiveScale = clampFitScale(
+        Math.min(
+          availableW / spreadMetrics.totalW,
+          availableH / spreadMetrics.maxH,
+        ),
+      )
+    } else if (fitMode === 'fit-width') {
+      effectiveScale = clampFitScale(availableW / spreadMetrics.totalW)
+    }
+  }
 
   useEffect(() => {
-    if (fitWidth && onComputedScale && baseWidth > 0 && containerWidth > 0) {
+    if (fitMode !== 'manual' && hasReadyMetrics && onComputedScale) {
       onComputedScale(effectiveScale)
     }
-  }, [fitWidth, effectiveScale, baseWidth, containerWidth, onComputedScale])
-
-  useEffect(() => {
-    const canvas = canvasRef.current
-    if (!pdfDocument || !canvas || !currentPage) {
-      return undefined
-    }
-
-    let cancelled = false
-
-    const renderHandle = renderPageToCanvas({
-      pdfDocument,
-      pageNumber: currentPage,
-      canvas,
-      scale: effectiveScale,
-    })
-
-    renderHandle.promise
-      .then((completed) => {
-        if (!cancelled && completed) {
-          setRenderError('')
-        }
-      })
-      .catch((error) => {
-        if (!cancelled) {
-          setRenderError(error?.message || 'Failed to render PDF page.')
-        }
-      })
-
-    return () => {
-      cancelled = true
-      renderHandle.cancel()
-    }
-  }, [pdfDocument, currentPage, effectiveScale])
+  }, [fitMode, hasReadyMetrics, effectiveScale, onComputedScale])
 
   function handleDragOver(event) {
     event.preventDefault()
@@ -144,6 +323,20 @@ function PdfCanvasView({
   }
 
   const displayError = errorMessage || renderError
+  const spreadMatches = spread.reduce(
+    (sum, pageNum) => sum + (pageMatchCounts?.[pageNum] ?? 0),
+    0,
+  )
+  const isTwoPageBook = viewMode === 'book' && spread.length === 2
+  const canGoPrev = Boolean(pdfDocument) && spread.length > 0 && spread[0] > 1
+  const canGoNext =
+    Boolean(pdfDocument) &&
+    spread.length > 0 &&
+    spread[spread.length - 1] < numPages
+  const spreadLabel =
+    spread.length === 2 ? `${spread[0]}–${spread[1]}` : String(currentPage)
+  const zoomPercent = Math.round(effectiveScale * 100)
+  const showFloatingControls = isFullscreen && controlsVisible
 
   return (
     <main
@@ -151,7 +344,11 @@ function PdfCanvasView({
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className={`relative flex flex-1 overflow-auto bg-slate-100 p-6 transition-colors dark:bg-slate-950 ${
+      onMouseMove={isFullscreen ? revealControls : undefined}
+      onTouchStart={isFullscreen ? revealControls : undefined}
+      className={`relative flex flex-1 overflow-auto bg-slate-100 transition-colors dark:bg-slate-950 ${
+        isFullscreen ? 'p-1' : 'p-2'
+      } ${isFullscreen && !controlsVisible ? 'cursor-none' : ''} ${
         isDragging ? 'ring-2 ring-inset ring-indigo-500' : ''
       }`}
     >
@@ -162,6 +359,58 @@ function PdfCanvasView({
             <span className="text-sm font-semibold">Drop PDF to open</span>
           </div>
         </div>
+      )}
+
+      {pdfDocument && spreadMatches > 0 && (
+        <div
+          className={`pointer-events-none fixed left-1/2 z-10 -translate-x-1/2 rounded-full border border-amber-300 bg-amber-50/95 px-3 py-0.5 text-xs font-medium text-amber-800 shadow-sm dark:border-amber-700 dark:bg-amber-950/90 dark:text-amber-200 ${
+            isFullscreen ? 'top-3' : 'top-14'
+          }`}
+        >
+          {spreadMatches} {spreadMatches === 1 ? 'match' : 'matches'} in view
+        </div>
+      )}
+
+      {isFullscreen && pdfDocument && speechNotice && (
+        <div className="pointer-events-none fixed top-11 left-1/2 z-30 -translate-x-1/2 rounded-full border border-amber-300 bg-amber-50/95 px-3 py-1 text-xs font-medium text-amber-800 shadow-sm dark:border-amber-700 dark:bg-amber-950/90 dark:text-amber-200">
+          {speechNotice}
+        </div>
+      )}
+
+      {isFullscreen && pdfDocument && (
+        <>
+          <button
+            type="button"
+            disabled={!canGoPrev}
+            onClick={(event) => {
+              event.stopPropagation()
+              revealControls()
+              onPrevSpread()
+            }}
+            aria-label="Previous spread edge button"
+            className="group fixed inset-y-0 left-0 z-20 flex w-12 items-center justify-start pl-2 focus:outline-none disabled:pointer-events-none"
+          >
+            <span className="rounded-full bg-slate-900/45 p-1.5 text-white opacity-0 shadow-sm backdrop-blur-xs transition-opacity group-hover:opacity-100 dark:bg-slate-800/70">
+              <ChevronLeft className="h-4 w-4" />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!canGoNext}
+            onClick={(event) => {
+              event.stopPropagation()
+              revealControls()
+              onNextSpread()
+            }}
+            aria-label="Next spread edge button"
+            className="group fixed inset-y-0 right-4 z-20 flex w-12 items-center justify-end pr-2 focus:outline-none disabled:pointer-events-none"
+          >
+            <span className="rounded-full bg-slate-900/45 p-1.5 text-white opacity-0 shadow-sm backdrop-blur-xs transition-opacity group-hover:opacity-100 dark:bg-slate-800/70">
+              <ChevronRight className="h-4 w-4" />
+            </span>
+          </button>
+        </>
       )}
 
       {!pdfDocument ? (
@@ -192,23 +441,224 @@ function PdfCanvasView({
           )}
         </div>
       ) : (
-        <div className="m-auto flex flex-col items-center gap-3">
-          {pageMatchCount > 0 && (
-            <div className="rounded-full border border-amber-300 bg-amber-50 px-3 py-0.5 text-xs font-medium text-amber-800 shadow-xs dark:border-amber-700 dark:bg-amber-950/70 dark:text-amber-200">
-              {pageMatchCount} {pageMatchCount === 1 ? 'match' : 'matches'} on
-              page {currentPage}
-            </div>
-          )}
-
+        <div className="m-auto flex flex-col items-center">
           {displayError ? (
             <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-300">
               {displayError}
             </div>
-          ) : (
-            <div className="relative rounded-md border border-slate-300 bg-white shadow-md dark:border-slate-700">
-              <canvas ref={canvasRef} className="block rounded-md bg-white" />
+          ) : isTwoPageBook ? (
+            <div className="flex items-center justify-center rounded-md border border-slate-300 bg-slate-200/90 p-0.5 shadow-xl dark:border-slate-700 dark:bg-slate-800/90">
+              <PageCanvasSlot
+                pdfDocument={pdfDocument}
+                pageNumber={spread[0]}
+                scale={effectiveScale}
+                position="left"
+                onError={setRenderError}
+              />
+              <div
+                aria-hidden="true"
+                className="w-px self-stretch bg-slate-400/70 dark:bg-slate-950/80"
+              />
+              <PageCanvasSlot
+                pdfDocument={pdfDocument}
+                pageNumber={spread[1]}
+                scale={effectiveScale}
+                position="right"
+                onError={setRenderError}
+              />
             </div>
+          ) : (
+            <PageCanvasSlot
+              pdfDocument={pdfDocument}
+              pageNumber={spread[0]}
+              scale={effectiveScale}
+              position="single"
+              onError={setRenderError}
+            />
           )}
+        </div>
+      )}
+
+      {isFullscreen && (
+        <div
+          onMouseEnter={() => {
+            isHoveringPillRef.current = true
+            clearIdleTimer()
+            setHiddenSession(0)
+          }}
+          onMouseLeave={() => {
+            isHoveringPillRef.current = false
+            scheduleIdleHide()
+          }}
+          onClick={(event) => event.stopPropagation()}
+          className={`fixed bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-slate-200/80 bg-white/88 px-3 py-1.5 text-xs text-slate-800 shadow-lg backdrop-blur-md transition-all duration-200 dark:border-slate-700/80 dark:bg-slate-900/88 dark:text-slate-100 ${
+            showFloatingControls
+              ? 'translate-y-0 opacity-100'
+              : 'pointer-events-none translate-y-2 opacity-0'
+          }`}
+        >
+          <button
+            type="button"
+            disabled={!canGoPrev}
+            onClick={onPrevSpread}
+            aria-label="Previous spread"
+            title="Previous (Left Arrow)"
+            className="cursor-pointer rounded-full p-1 text-slate-600 transition hover:bg-slate-200/70 disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-300 dark:hover:bg-slate-700"
+          >
+            <ChevronLeft className="h-4 w-4" />
+          </button>
+
+          <span className="min-w-14 px-1 text-center font-medium tabular-nums">
+            {pdfDocument ? `${spreadLabel} / ${numPages}` : '0 / 0'}
+          </span>
+
+          <button
+            type="button"
+            disabled={!canGoNext}
+            onClick={onNextSpread}
+            aria-label="Next spread"
+            title="Next (Right Arrow)"
+            className="cursor-pointer rounded-full p-1 text-slate-600 transition hover:bg-slate-200/70 disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-300 dark:hover:bg-slate-700"
+          >
+            <ChevronRight className="h-4 w-4" />
+          </button>
+
+          <div className="mx-0.5 h-4 w-px bg-slate-300/80 dark:bg-slate-700" />
+
+          <button
+            type="button"
+            disabled={!pdfDocument}
+            onClick={onFitPage}
+            aria-pressed={fitMode === 'fit-page'}
+            title="Fit Screen"
+            className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              fitMode === 'fit-page'
+                ? 'bg-indigo-600 text-white dark:bg-indigo-500'
+                : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-700'
+            }`}
+          >
+            <Maximize className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Fit Screen</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!pdfDocument}
+            onClick={onFitWidth}
+            aria-pressed={fitMode === 'fit-width'}
+            title="Fit Width"
+            className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              fitMode === 'fit-width'
+                ? 'bg-indigo-600 text-white dark:bg-indigo-500'
+                : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-700'
+            }`}
+          >
+            <MoveHorizontal className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Fit Width</span>
+          </button>
+
+          <div className="mx-0.5 h-4 w-px bg-slate-300/80 dark:bg-slate-700" />
+
+          <button
+            type="button"
+            disabled={!pdfDocument}
+            onClick={onZoomOut}
+            aria-label="Zoom out"
+            className="cursor-pointer rounded-full p-1 text-slate-600 transition hover:bg-slate-200/70 disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-300 dark:hover:bg-slate-700"
+          >
+            <ZoomOut className="h-3.5 w-3.5" />
+          </button>
+
+          <span className="min-w-10 text-center font-medium tabular-nums">
+            {pdfDocument ? `${zoomPercent}%` : '100%'}
+          </span>
+
+          <button
+            type="button"
+            disabled={!pdfDocument}
+            onClick={onZoomIn}
+            aria-label="Zoom in"
+            className="cursor-pointer rounded-full p-1 text-slate-600 transition hover:bg-slate-200/70 disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-300 dark:hover:bg-slate-700"
+          >
+            <ZoomIn className="h-3.5 w-3.5" />
+          </button>
+
+          <div className="mx-0.5 h-4 w-px bg-slate-300/80 dark:bg-slate-700" />
+
+          {speechSupported && (
+            <>
+              <button
+                type="button"
+                disabled={!pdfDocument || isOcrRunning}
+                onClick={onSpeechTogglePlay}
+                aria-label={
+                  isOcrRunning
+                    ? 'Running OCR'
+                    : speechStatus === 'playing'
+                      ? 'Pause read aloud'
+                      : speechStatus === 'paused'
+                        ? 'Resume read aloud'
+                        : 'Read aloud'
+                }
+                title={
+                  isOcrRunning
+                    ? 'Running page OCR...'
+                    : speechStatus === 'playing'
+                      ? 'Pause Read Aloud'
+                      : speechStatus === 'paused'
+                        ? 'Resume Read Aloud'
+                        : 'Read Aloud'
+                }
+                className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                  speechStatus !== 'idle' || isOcrRunning
+                    ? 'bg-indigo-600 text-white dark:bg-indigo-500'
+                    : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-700'
+                }`}
+              >
+                {speechStatus === 'playing' ? (
+                  <Pause className="h-3.5 w-3.5" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+                {isOcrRunning ? (
+                  <span className="tabular-nums text-[11px]">
+                    OCR p.{ocrProgress.page} ·{' '}
+                    {Math.round((ocrProgress.progress || 0) * 100)}%
+                  </span>
+                ) : (
+                  speechStatus !== 'idle' && (
+                    <span className="tabular-nums text-[11px]">
+                      p.{speechPage} · {speechChunkIndex + 1}/{speechChunkTotal}
+                    </span>
+                  )
+                )}
+              </button>
+
+              {(speechStatus !== 'idle' || isOcrRunning) && (
+                <button
+                  type="button"
+                  onClick={onSpeechStop}
+                  aria-label="Stop read aloud"
+                  title="Stop Read Aloud"
+                  className="cursor-pointer rounded-full p-1 text-slate-600 transition hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-700"
+                >
+                  <Square className="h-3 w-3" />
+                </button>
+              )}
+
+              <div className="mx-0.5 h-4 w-px bg-slate-300/80 dark:bg-slate-700" />
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={onExitFullscreen}
+            title="Exit Fullscreen (Esc / F)"
+            className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-slate-200/80 px-2.5 py-1 font-medium text-slate-800 transition hover:bg-slate-300/80 dark:bg-slate-700/80 dark:text-slate-100 dark:hover:bg-slate-600"
+          >
+            <Minimize2 className="h-3.5 w-3.5" />
+            <span>Exit</span>
+          </button>
         </div>
       )}
     </main>

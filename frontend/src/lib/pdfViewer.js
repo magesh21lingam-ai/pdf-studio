@@ -1,11 +1,32 @@
 import * as pdfjsLib from 'pdfjs-dist'
 import pdfWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import { reconstructPageTextFromItems } from './pdfTextLayout.js'
+
+export {
+  getNextSpreadPage,
+  getPrevSpreadPage,
+  getVisibleSpread,
+} from './pdfSpread'
+export { reconstructPageTextFromItems } from './pdfTextLayout.js'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker
 
 const DEFAULT_MAX_DPR = 2
 const MAX_CANVAS_SIDE = 4096
 const MAX_CANVAS_PIXELS = 12_000_000
+const TEXT_YIELD_PAGE_INTERVAL = 4
+
+const baseUrl = import.meta.env.BASE_URL.endsWith('/')
+  ? import.meta.env.BASE_URL
+  : `${import.meta.env.BASE_URL}/`
+
+const PDFJS_ASSET_URLS = {
+  cMapUrl: `${baseUrl}pdfjs/cmaps/`,
+  cMapPacked: true,
+  standardFontDataUrl: `${baseUrl}pdfjs/standard_fonts/`,
+  wasmUrl: `${baseUrl}pdfjs/wasm/`,
+  iccUrl: `${baseUrl}pdfjs/iccs/`,
+}
 
 // Serialize render tasks per canvas so React StrictMode double-mounts or rapid
 // page/zoom changes never overlap two page.render() calls on the same canvas.
@@ -35,7 +56,10 @@ export async function toPdfBytes(source) {
 export async function loadPdfDocument(source) {
   const bytes = await toPdfBytes(source)
   // Always clone before passing to pdf.js so worker transfer never detaches bytes.
-  const loadingTask = pdfjsLib.getDocument({ data: bytes.slice() })
+  const loadingTask = pdfjsLib.getDocument({
+    data: bytes.slice(),
+    ...PDFJS_ASSET_URLS,
+  })
   const pdfDocument = await loadingTask.promise
   documentLoadingTasks.set(pdfDocument, loadingTask)
 
@@ -207,25 +231,12 @@ export function renderPageToCanvas({
 export async function extractPageText(pdfDocument, pageNumber) {
   const page = await pdfDocument.getPage(pageNumber)
   const textContent = await page.getTextContent()
-
-  const chunks = []
-  for (const item of textContent.items) {
-    if (!('str' in item)) {
-      continue
-    }
-    chunks.push(item.str)
-    if (item.hasEOL) {
-      chunks.push('\n')
-    } else if (item.str && !item.str.endsWith(' ')) {
-      chunks.push(' ')
-    }
-  }
-
-  return chunks.join('').replace(/[ \t]+/g, ' ').trim()
+  return reconstructPageTextFromItems(textContent.items)
 }
 
 /**
- * Extract searchable text across every page of a PDF document incrementally.
+ * Extract searchable text across every page of a PDF document incrementally,
+ * yielding periodically so large PDFs do not block page rendering or UI events.
  *
  * @param {import('pdfjs-dist').PDFDocumentProxy} pdfDocument
  * @param {AbortSignal} [signal]
@@ -238,7 +249,14 @@ export async function extractDocumentText(pdfDocument, signal) {
     if (signal?.aborted) {
       return pagesText
     }
-    pagesText[pageNumber - 1] = await extractPageText(pdfDocument, pageNumber)
+    try {
+      pagesText[pageNumber - 1] = await extractPageText(pdfDocument, pageNumber)
+    } catch (error) {
+      console.error(`Failed to extract text for page ${pageNumber}:`, error)
+    }
+    if (pageNumber % TEXT_YIELD_PAGE_INTERVAL === 0) {
+      await new Promise((resolve) => window.setTimeout(resolve, 0))
+    }
   }
 
   return pagesText
