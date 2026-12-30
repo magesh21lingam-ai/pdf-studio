@@ -25,7 +25,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
-import { OCR_LANGUAGE_OPTIONS } from '../lib/pdfOcr'
+import { OCR_LANGUAGE_OPTIONS, OCR_MODE_OPTIONS } from '../lib/pdfOcr'
 import {
   formatVoiceLabel,
   partitionVoicesForSelector,
@@ -79,6 +79,7 @@ function Toolbar({
   speechChunkTotal,
   speechNotice,
   ocrLang,
+  ocrMode,
   isOcrRunning,
   ocrProgress,
   copiedSuccess,
@@ -106,6 +107,7 @@ function Toolbar({
   onSelectVoice,
   onChangeSpeechRate,
   onChangeOcrLang,
+  onChangeOcrMode,
   onToggleAutoTurn,
   onCopyPageText,
   onToggleSpeechPreview,
@@ -644,9 +646,27 @@ function Toolbar({
             </label>
 
             <label className="flex items-center gap-1.5">
+              <span className="text-slate-500 dark:text-slate-400">Mode</span>
+              <select
+                aria-label="OCR mode"
+                title="Auto runs OCR on scanned or broken-font pages; Always OCR forces OCR on all pages; Text only skips OCR"
+                value={ocrMode}
+                onChange={(event) => onChangeOcrMode(event.target.value)}
+                className="rounded-md border border-slate-300 bg-white px-1.5 py-1 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              >
+                {OCR_MODE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="flex items-center gap-1.5">
               <span className="text-slate-500 dark:text-slate-400">Speed</span>
               <select
                 aria-label="Speech speed"
+                title="Local Tamil voice is auto-calibrated so 1× plays at normal pace"
                 value={String(speechRate)}
                 onChange={(event) =>
                   onChangeSpeechRate(Number.parseFloat(event.target.value))
@@ -713,6 +733,9 @@ function Toolbar({
           <div className="flex items-center gap-2">
             {isOcrRunning ? (
               <span className="inline-flex items-center gap-1.5 rounded-md border border-indigo-300 bg-indigo-50 px-2 py-0.5 font-medium tabular-nums text-indigo-700 dark:border-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-200">
+                {ocrProgress.reason === 'broken-font'
+                  ? 'Broken font layer · '
+                  : ''}
                 OCR p. {ocrProgress.page} ·{' '}
                 {Math.round((ocrProgress.progress || 0) * 100)}%
               </span>

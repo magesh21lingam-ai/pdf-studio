@@ -16,6 +16,61 @@ const SOFT_HYPHEN_REGEX = /\u00AD/g
 const TAMIL_CHAR_REGEX = /[\u0B80-\u0BFF]/
 const DOT_PLACEHOLDER = '\uE000'
 
+/**
+ * Detect corrupted/garbled text layers in typed PDFs (e.g., broken ToUnicode maps
+ * leaking Greek/Greek Extended characters into Tamil, invalid visual-order pre-base
+ * vowel signs, U+FFFD replacement runs, or elevated control/PUA junk) so callers
+ * can fall back automatically to offline OCR.
+ *
+ * @param {string} text
+ * @returns {{ isGarbled: boolean, reason: string | null }}
+ */
+export function detectGarbledText(text) {
+  if (typeof text !== 'string' || !text.trim()) {
+    return { isGarbled: false, reason: null }
+  }
+
+  const nonSpace = text.replace(/\s+/g, '').length
+  if (nonSpace === 0) {
+    return { isGarbled: false, reason: null }
+  }
+
+  const tamilCount = (text.match(/[\u0B80-\u0BFF]/g) || []).length
+  const greekExtCount = (text.match(/[\u1F00-\u1FFF]/g) || []).length
+  const greekCount = (text.match(/[\u0370-\u03FF]/g) || []).length
+
+  if (
+    (tamilCount >= 5 &&
+      (greekExtCount >= 2 ||
+        (greekCount + greekExtCount) / nonSpace >= 0.02)) ||
+    (greekExtCount >= 6 && greekExtCount / nonSpace >= 0.05)
+  ) {
+    return { isGarbled: true, reason: 'legacy-tamil-font-map' }
+  }
+
+  const visualOrderCount = (
+    text.match(
+      /(?:^|[\s"'([\u2013\u2014-])[\u0BC6\u0BC7\u0BC8][\u0B95-\u0BB9]/gm,
+    ) || []
+  ).length
+
+  if (tamilCount >= 5 && visualOrderCount >= 2) {
+    return { isGarbled: true, reason: 'visual-order-tamil' }
+  }
+
+  const replacementCount = (text.match(/\uFFFD/g) || []).length
+  if (replacementCount >= 3 && replacementCount / nonSpace >= 0.01) {
+    return { isGarbled: true, reason: 'replacement-chars' }
+  }
+
+  const junkCount = (text.match(/[\u0080-\u009F\uE000-\uF8FF]/g) || []).length
+  if (junkCount >= 8 && junkCount / nonSpace >= 0.02) {
+    return { isGarbled: true, reason: 'control-pua-junk' }
+  }
+
+  return { isGarbled: false, reason: null }
+}
+
 const STANDALONE_PAGE_LINE_REGEX =
   /^[\s*\u2022\u00B7\-—–~✦✧★☆§¶|]*\d{1,4}[\s*\u2022\u00B7\-—–~✦✧★☆§¶|]*$/
 const PAGE_X_OF_Y_LINE_REGEX = /^Page\s+\d+\s*(?:of\s+\d+)?$/i
@@ -232,9 +287,10 @@ function isStandaloneFooterOrDivider(line) {
 }
 
 /**
- * Join a hyphenated word split across a page boundary when the continuation
- * begins with a lowercase letter or Tamil character. Ignores a single
- * standalone page-number line at the bottom of prevPageText or top of nextPageText.
+ * Join a hyphenated Latin word split across a page boundary when the continuation
+ * begins with a lowercase ASCII letter. Ignores a single standalone page-number
+ * line at the bottom of prevPageText or top of nextPageText. Never merges Tamil
+ * words across page boundaries.
  *
  * @param {string} prevPageText
  * @param {string} nextPageText
@@ -255,8 +311,8 @@ export function joinCrossPageHyphen(prevPageText, nextPageText) {
     .replace(/^[ \t]*\d{1,4}[ \t]*(?:\r?\n)/, '')
     .trimStart()
 
-  const prevMatch = /([A-Za-z\u0B80-\u0BFF]+)[-‐‑\u00AD]$/.exec(prevCandidate)
-  const nextMatch = /^([a-z\u0B80-\u0BFF]+)([\s\S]*)$/.exec(nextCandidate)
+  const prevMatch = /([A-Za-z]+)[-‐‑\u00AD]$/.exec(prevCandidate)
+  const nextMatch = /^([a-z]+)([\s\S]*)$/.exec(nextCandidate)
 
   if (!prevMatch || !nextMatch) {
     return {
@@ -380,7 +436,7 @@ function stripTopBottomPageLabels(lines) {
  * strips zero-width/BOM and C1/PUA control chars, repairs OCR-confused ெள -> ௌ,
  * applies NFC normalization (preserving Tamil numerals and punctuation), heals
  * detached Tamil vowel/pulli marks, removes lone top/bottom "Page"/"Pages" labels,
- * rejoins broken Tamil line wraps, and collapses single line breaks inside paragraphs.
+ * and collapses single line breaks inside paragraphs without merging Tamil dashes across lines.
  *
  * @param {string} text
  * @returns {string}
@@ -400,12 +456,6 @@ export function cleanTamilText(text) {
 
   // Drop lone "Page" / "Pages" header/footer lines at page top/bottom only.
   cleaned = stripTopBottomPageLabels(cleaned.split('\n')).join('\n')
-
-  // Rejoin broken Tamil word wraps before collapsing single newlines.
-  cleaned = cleaned.replace(
-    /([\u0B80-\u0BFF])[-‐‑\u00AD][ \t]*\n[ \t]*([\u0B80-\u0BFF])/g,
-    '$1$2',
-  )
 
   return cleaned
     .split(/\n[ \t]*\n+/)
@@ -594,9 +644,18 @@ export function normalizeForSpeech(rawText, options = {}) {
     return ''
   }
 
-  // De-hyphenate wrapped lines before collapsing single newlines.
+  // Explicitly convert any trailing dash/hyphen at the end of a Tamil line
+  // before a wrapped Tamil word into ", " so line breaks never merge Tamil words.
+  if (TAMIL_CHAR_REGEX.test(text)) {
+    text = text.replace(
+      /(?<=[\u0B80-\u0BFF])[ \t\u00A0]*(?:--+|[-\u2010\u2011\u2012\u2013\u2014])[ \t\u00A0]*\n[ \t\u00A0]*(?=[\u0B80-\u0BFF])/g,
+      ', ',
+    )
+  }
+
+  // De-hyphenate wrapped Latin/English lines only before collapsing single newlines.
   text = text.replace(
-    /([A-Za-z\u0B80-\u0BFF]+)[-‐‑][ \t]*\n[ \t]*([a-z\u0B80-\u0BFF]+)/g,
+    /([A-Za-z]+)[-‐‑][ \t]*\n[ \t]*([a-z]+)/g,
     (_match, prefix, suffix) =>
       SPACE_HYPHEN_PREFIXES.has(prefix.toLowerCase())
         ? `${prefix} ${suffix}`
@@ -622,9 +681,16 @@ export function normalizeForSpeech(rawText, options = {}) {
     .replace(/[|~^•◦▪▫‣⁃]/g, ' ')
     .replace(/\[\s*\]|\(\s*\)|\{\s*\}/g, ' ')
 
-  // Remove isolated quote specks between Tamil words.
+  // Preserve Tamil dialogue & terminal-punctuation line boundaries as separate chunks
+  // before collapsing wrapped lines inside paragraphs.
   if (TAMIL_CHAR_REGEX.test(text)) {
-    text = text.replace(/(?<=[\u0B80-\u0BFF]\s)['"`]+(?=\s[\u0B80-\u0BFF])/g, ' ')
+    text = text
+      .replace(/(?<=[\u0B80-\u0BFF]\s)['"`]+(?=\s[\u0B80-\u0BFF])/g, ' ')
+      .replace(
+        /((?:\.{2,}|…|[.!?])["'”’]?)[ \t\u00A0]*\n(?![ \t\u00A0]*\n)/g,
+        '$1\n\n',
+      )
+      .replace(/\n(?=[ \t\u00A0]*["'“‘])/g, '\n\n')
   }
 
   // Collapse single line breaks inside paragraphs while preserving paragraph breaks.
@@ -646,18 +712,18 @@ export function normalizeForSpeech(rawText, options = {}) {
     let spoken = expandEnglishAbbreviations(paragraph)
 
     if (TAMIL_CHAR_REGEX.test(spoken)) {
-      // Remove tight word-attached Tamil suffixes (e.g. கேட்-ஐப் -> கேட்ஐப்),
-      // before collapsing spaced Tamil hyphen/dash compounds to a single space.
-      spoken = spoken.replace(
-        /(?<=[\u0B80-\u0BFF])[-\u2010\u2011](?=[\u0B80-\u0BFF])/g,
-        '',
-      )
-
-      // Collapse hyphenated/dashed Tamil compounds to a space instead of injecting pause commas.
-      spoken = spoken.replace(
-        /(?<=[\u0B80-\u0BFF])[ \t\u00A0]*[-‐‑–—][ \t\u00A0]*(?=[\u0B80-\u0BFF])/g,
-        ' ',
-      )
+      // Remove tight word-attached single Tamil suffixes (e.g. கேட்-ஐப் -> கேட்ஐப்),
+      // while collapsing spaced hyphenated compounds (e.g. பிளாக் - மெயில் -> பிளாக் மெயில்)
+      // without altering "--", "—", "–", or leading "-word" dialogue dashes.
+      spoken = spoken
+        .replace(
+          /(?<=[\u0B80-\u0BFF])(?<!-)[-\u2010\u2011](?!-)(?=[\u0B80-\u0BFF])/g,
+          '',
+        )
+        .replace(
+          /(?<=[\u0B80-\u0BFF])[ \t\u00A0]+-[ \t\u00A0]+(?=[\u0B80-\u0BFF])/g,
+          ' ',
+        )
 
       // Strip stray OCR ASCII punctuation specks (*, ~, |, ^, _, backticks) around/between Tamil words.
       spoken = spoken
@@ -673,17 +739,36 @@ export function normalizeForSpeech(rawText, options = {}) {
       // Strip isolated 1-2 char ASCII OCR noise (e.g. "gw,") on Tamil-dominant lines.
       spoken = stripTamilAsciiNoise(spoken, forceTamMode)
 
-      // Collapse ellipses and repeated periods/commas in Tamil prose.
+      // Preserve Tamil dramatic pauses from ellipses:
+      // strip ellipses immediately before !, ?, or a separate . (avoiding backtracking inside "..."),
+      // turn end-of-dialogue/line ellipsis into ".", and mid-sentence ellipsis into ", ".
       spoken = spoken
-        .replace(/[ \t\u00A0]*(?:\.{2,}|…)[ \t\u00A0]*/g, ' ')
-        .replace(/,{2,}/g, ',')
+        .replace(/(?:\.{2,}|…)[ \t\u00A0]*(?=[!?])/g, '')
+        .replace(/(?:…[ \t\u00A0]*\.|(?:\.{2,}|…)[ \t\u00A0]+\.)/g, '.')
+        .replace(/[ \t\u00A0]*(?:\.{2,}|…)[ \t\u00A0]*$/g, '.')
+        .replace(/[ \t\u00A0]*(?:\.{2,}|…)[ \t\u00A0]*/g, ', ')
+
+      // Handle "--", em/en/figure dashes, and leading attached "-word" dashes across optional spaces/newlines:
+      // drop when already preceded by terminal punctuation/comma; otherwise use ", ".
+      spoken = spoken
+        .replace(
+          /(?<=[.?!,])(?:[ \t\u00A0\n]*(?:--+|[\u2012\u2013\u2014])[ \t\u00A0\n]*|[ \t\u00A0]*-[ \t\u00A0]*(?=[\u0B80-\u0BFF]))/g,
+          ' ',
+        )
+        .replace(
+          /[ \t\u00A0\n]*(?:--+|[\u2012\u2013\u2014])[ \t\u00A0\n]*|[ \t\u00A0]*-[ \t\u00A0]*(?=[\u0B80-\u0BFF])/g,
+          ', ',
+        )
+        .replace(/\.{2,}/g, '.')
     }
 
-    // Convert remaining em/en dashes and spaced hyphens to pause commas.
+    // Convert remaining em/en dashes and spaced hyphens to pause commas and normalize punctuation.
     spoken = spoken
       .replace(/[ \t\u00A0]*[—–][ \t\u00A0]*/g, ', ')
       .replace(/[ \t\u00A0]+-[ \t\u00A0]+/g, ', ')
-      .replace(/,[ \t\u00A0]*,+/g, ',')
+      .replace(/,[ \t\u00A0]*,+/g, ', ')
+      .replace(/[ \t\u00A0]*,[ \t\u00A0]*([!?.])/g, '$1')
+      .replace(/([!?])[ \t\u00A0]*\./g, '$1')
       .replace(/[ \t\u00A0]+([,?!;:]|\.(?!\d))/g, '$1')
       .replace(/[ \t\u00A0]+/g, ' ')
       .trim()

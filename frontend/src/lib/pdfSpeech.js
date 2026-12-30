@@ -251,6 +251,36 @@ export function chunkTextForSpeech(rawText, maxChunkLength, options) {
   return splitIntoSpeechChunks(rawText, maxChunkLength, options)
 }
 
+export const VOICE_RATE_MULTIPLIERS = {
+  localTamil: 1.5,
+  default: 1.0,
+}
+
+/**
+ * Calibrate the UI speech rate for the resolved SpeechSynthesisVoice.
+ * Local desktop Tamil voices (e.g. Microsoft Valluvar) speak slowly at 1.0,
+ * so apply the localTamil baseline multiplier while leaving English and
+ * Online (Natural) voices unscaled.
+ *
+ * @param {number} uiRate
+ * @param {SpeechSynthesisVoice | null | undefined} resolvedVoice
+ * @returns {number}
+ */
+export function getEffectiveSpeechRate(uiRate, resolvedVoice) {
+  const safeUiRate = Number.isFinite(Number(uiRate)) ? Number(uiRate) : 1
+  const isLocalDesktopTamil =
+    resolvedVoice?.localService === true &&
+    resolvedVoice?.lang?.toLowerCase().startsWith('ta') &&
+    !/online|natural/i.test(resolvedVoice?.name || '')
+
+  const multiplier = isLocalDesktopTamil
+    ? VOICE_RATE_MULTIPLIERS.localTamil
+    : VOICE_RATE_MULTIPLIERS.default
+
+  const scaled = Math.min(3.0, Math.max(0.1, safeUiRate * multiplier))
+  return Number(scaled.toFixed(3))
+}
+
 /**
  * Clamp Web Speech API utterance numeric options to W3C specification ranges.
  *
@@ -298,7 +328,7 @@ export function createSpeechController() {
     const chunkIsTamil = containsTamilText(chunkText)
     const { rate, pitch, volume } = clampSpeechParams(options)
     const utterance = new window.SpeechSynthesisUtterance(chunkText)
-    utterance.rate = rate
+    utterance.rate = getEffectiveSpeechRate(rate, options.voice)
     utterance.pitch = pitch
     utterance.volume = volume
 

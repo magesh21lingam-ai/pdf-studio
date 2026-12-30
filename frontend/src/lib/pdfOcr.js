@@ -1,9 +1,13 @@
 import { createWorker, OEM, PSM } from 'tesseract.js'
 import { cleanTamilText } from './speechText.js'
 
-const OCR_RENDER_SCALE = 2.6
-const MAX_OCR_CANVAS_SIDE = 2800
-const MAX_OCR_CANVAS_PIXELS = 6_000_000
+const SCAN_OCR_RENDER_SCALE = 2.6
+const DIGITAL_OCR_RENDER_SCALE = 3.2
+const MAX_SCAN_OCR_SIDE = 2800
+const MAX_DIGITAL_OCR_SIDE = 3200
+const MAX_SCAN_OCR_PIXELS = 6_000_000
+const MAX_DIGITAL_OCR_PIXELS = 8_500_000
+const OCR_CANVAS_PADDING_PX = 20
 const GENTLE_CONTRAST_FACTOR = 1.18
 const INVISIBLE_OCR_CHARS_REGEX = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g
 
@@ -23,6 +27,12 @@ export const OCR_LANGUAGE_OPTIONS = [
   { id: 'tam', label: 'Tamil (tam)' },
   { id: 'tam+eng', label: 'Tamil + English (tam+eng)' },
   { id: 'eng', label: 'English (eng)' },
+]
+
+export const OCR_MODE_OPTIONS = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'always', label: 'Always OCR' },
+  { id: 'text-only', label: 'Text only' },
 ]
 
 const ocrCache = new Map()
@@ -97,8 +107,9 @@ export function cleanOcrText(rawText) {
     return ''
   }
 
+  // Rejoin broken Latin/English wrapped words only (never merge Tamil wrapped lines).
   normalized = normalized.replace(
-    /([A-Za-z\u0B80-\u0BFF]+)[-‐‑][ \t]*\n[ \t]*([a-z\u0B80-\u0BFF]+)/g,
+    /([A-Za-z]+)[-‐‑][ \t]*\n[ \t]*([a-z]+)/g,
     (_match, prefix, suffix) =>
       COMPOUND_HYPHEN_PREFIXES.has(prefix.toLowerCase())
         ? `${prefix}-${suffix}`
@@ -108,7 +119,7 @@ export function cleanOcrText(rawText) {
   return cleanTamilText(normalized)
 }
 
-function enhanceCanvasForOcr(canvas) {
+function enhanceCanvasForOcr(canvas, { isDigitalPage = false } = {}) {
   const ctx = canvas.getContext('2d', { willReadFrequently: true })
   if (!ctx || canvas.width === 0 || canvas.height === 0) {
     return
@@ -117,6 +128,30 @@ function enhanceCanvasForOcr(canvas) {
   const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height)
   const pixels = imageData.data
   const pixelCount = canvas.width * canvas.height
+
+  // Digital/typed PDFs with crisp vector glyphs need pure grayscale without contrast boost
+  // so thin Tamil pulli dots (்) and tight curves stay sharp without haloing.
+  if (isDigitalPage) {
+    for (let p = 0, idx = 0; p < pixelCount; p += 1, idx += 4) {
+      const lum = Math.min(
+        255,
+        Math.max(
+          0,
+          Math.round(
+            0.299 * pixels[idx] +
+              0.587 * pixels[idx + 1] +
+              0.114 * pixels[idx + 2],
+          ),
+        ),
+      )
+      pixels[idx] = lum
+      pixels[idx + 1] = lum
+      pixels[idx + 2] = lum
+    }
+    ctx.putImageData(imageData, 0, 0)
+    return
+  }
+
   const histogram = new Uint32Array(256)
   const luminances = new Uint8Array(pixelCount)
 
@@ -180,34 +215,61 @@ function enhanceCanvasForOcr(canvas) {
   ctx.putImageData(imageData, 0, 0)
 }
 
-async function renderPageForOcr(pdfDoc, pageNumber) {
+async function renderPageForOcr(pdfDoc, pageNumber, { isDigitalPage = false } = {}) {
   const page = await pdfDoc.getPage(pageNumber)
   const baseViewport = page.getViewport({ scale: 1 })
 
+  const targetScale = isDigitalPage
+    ? DIGITAL_OCR_RENDER_SCALE
+    : SCAN_OCR_RENDER_SCALE
+  const maxSide = isDigitalPage ? MAX_DIGITAL_OCR_SIDE : MAX_SCAN_OCR_SIDE
+  const maxPixels = isDigitalPage
+    ? MAX_DIGITAL_OCR_PIXELS
+    : MAX_SCAN_OCR_PIXELS
+
   const sideCap = Math.min(
-    MAX_OCR_CANVAS_SIDE / Math.max(baseViewport.width, 1),
-    MAX_OCR_CANVAS_SIDE / Math.max(baseViewport.height, 1),
+    maxSide / Math.max(baseViewport.width, 1),
+    maxSide / Math.max(baseViewport.height, 1),
   )
   const areaCap = Math.sqrt(
-    MAX_OCR_CANVAS_PIXELS /
-      Math.max(baseViewport.width * baseViewport.height, 1),
+    maxPixels / Math.max(baseViewport.width * baseViewport.height, 1),
   )
-  const scale = Math.max(0.75, Math.min(OCR_RENDER_SCALE, sideCap, areaCap))
+  const scale = Math.max(0.75, Math.min(targetScale, sideCap, areaCap))
   const viewport = page.getViewport({ scale })
 
-  const canvas = document.createElement('canvas')
-  canvas.width = Math.max(1, Math.floor(viewport.width))
-  canvas.height = Math.max(1, Math.floor(viewport.height))
+  const contentWidth = Math.max(1, Math.floor(viewport.width))
+  const contentHeight = Math.max(1, Math.floor(viewport.height))
+  const rawCanvas = document.createElement('canvas')
+  rawCanvas.width = contentWidth
+  rawCanvas.height = contentHeight
 
-  const canvasContext = canvas.getContext('2d', { willReadFrequently: true })
-  await page.render({
-    canvas,
-    canvasContext,
-    viewport,
-  }).promise
+  try {
+    const rawContext = rawCanvas.getContext('2d', { willReadFrequently: true })
+    await page.render({
+      canvas: rawCanvas,
+      canvasContext: rawContext,
+      viewport,
+    }).promise
 
-  enhanceCanvasForOcr(canvas)
-  return canvas
+    enhanceCanvasForOcr(rawCanvas, { isDigitalPage })
+
+    // Add a clean white border so Tesseract's line detector does not clip top/bottom edge lines.
+    const padding = OCR_CANVAS_PADDING_PX
+    const paddedCanvas = document.createElement('canvas')
+    paddedCanvas.width = contentWidth + padding * 2
+    paddedCanvas.height = contentHeight + padding * 2
+
+    const paddedContext = paddedCanvas.getContext('2d', {
+      willReadFrequently: true,
+    })
+    paddedContext.fillStyle = '#ffffff'
+    paddedContext.fillRect(0, 0, paddedCanvas.width, paddedCanvas.height)
+    paddedContext.drawImage(rawCanvas, padding, padding)
+    return paddedCanvas
+  } finally {
+    rawCanvas.width = 0
+    rawCanvas.height = 0
+  }
 }
 
 async function getReusableWorker(lang) {
@@ -235,6 +297,38 @@ async function getReusableWorker(lang) {
 
   activeWorkerState = { langKey, worker }
   return worker
+}
+
+function extractTesseractParagraphText(data) {
+  if (Array.isArray(data?.blocks) && data.blocks.length > 0) {
+    const paragraphs = []
+    for (const block of data.blocks) {
+      if (Array.isArray(block?.paragraphs) && block.paragraphs.length > 0) {
+        for (const para of block.paragraphs) {
+          const pText = typeof para?.text === 'string' ? para.text.trim() : ''
+          if (pText) {
+            paragraphs.push(pText)
+          }
+        }
+      } else if (typeof block?.text === 'string' && block.text.trim()) {
+        paragraphs.push(block.text.trim())
+      }
+    }
+    if (paragraphs.length > 0) {
+      return paragraphs.join('\n\n')
+    }
+  }
+
+  if (Array.isArray(data?.paragraphs) && data.paragraphs.length > 0) {
+    const paragraphs = data.paragraphs
+      .map((para) => (typeof para?.text === 'string' ? para.text.trim() : ''))
+      .filter(Boolean)
+    if (paragraphs.length > 0) {
+      return paragraphs.join('\n\n')
+    }
+  }
+
+  return typeof data?.text === 'string' ? data.text : ''
 }
 
 /**
@@ -279,6 +373,7 @@ export function getCachedOcrText(fileFingerprint, lang, pageNumber) {
  * @param {string | string[]} [options.lang='tam+eng']
  * @param {string} [options.psm=PSM.SINGLE_BLOCK]
  * @param {string} [options.fileFingerprint='default']
+ * @param {boolean} [options.isDigitalPage=false]
  * @param {(progress: { status: string, progress: number }) => void} [options.onProgress]
  * @param {AbortSignal} [options.signal]
  * @returns {Promise<string>}
@@ -290,6 +385,7 @@ export function ocrPdfPage(
     lang = 'tam+eng',
     psm = PSM.SINGLE_BLOCK,
     fileFingerprint = 'default',
+    isDigitalPage = false,
     onProgress,
     signal,
   } = {},
@@ -325,7 +421,9 @@ export function ocrPdfPage(
       }
 
       try {
-        tempCanvas = await renderPageForOcr(pdfDoc, pageNumber)
+        tempCanvas = await renderPageForOcr(pdfDoc, pageNumber, {
+          isDigitalPage,
+        })
         if (signal?.aborted) {
           const abortError = new Error('OCR aborted')
           abortError.name = 'AbortError'
@@ -347,8 +445,18 @@ export function ocrPdfPage(
           user_defined_dpi: '300',
         })
 
-        const { data } = await worker.recognize(tempCanvas)
-        const cleaned = cleanOcrText(data?.text || '')
+        const { data } = await worker.recognize(
+          tempCanvas,
+          {},
+          { text: true, blocks: true },
+        )
+        const rawParagraphText = extractTesseractParagraphText(data)
+        console.debug('[pdf-studio raw OCR]', {
+          pageNumber,
+          lang: langKey,
+          text: rawParagraphText,
+        })
+        const cleaned = cleanOcrText(rawParagraphText)
 
         if (!signal?.aborted) {
           ocrCache.set(cacheKey, cleaned)

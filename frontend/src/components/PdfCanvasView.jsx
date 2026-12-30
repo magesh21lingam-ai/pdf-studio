@@ -622,6 +622,9 @@ function PdfCanvasView({
                 )}
                 {isOcrRunning ? (
                   <span className="tabular-nums text-[11px]">
+                    {ocrProgress.reason === 'broken-font'
+                      ? 'Broken font · '
+                      : ''}
                     OCR p.{ocrProgress.page} ·{' '}
                     {Math.round((ocrProgress.progress || 0) * 100)}%
                   </span>
