@@ -80,6 +80,25 @@ function isEditableTarget(target) {
   )
 }
 
+const READ_MODE_HIDE_DELAY_MS = 2500
+const READ_MODE_TAP_REVEAL_DELAY_MS = 3000
+
+function isMobileViewport() {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.innerWidth === 'number' &&
+    window.innerWidth < 768
+  )
+}
+
+function supportsFineHover() {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(hover: hover) and (pointer: fine)').matches
+  )
+}
+
 function findMatches(pagesText, rawQuery) {
   const query = rawQuery.trim().toLowerCase()
   if (!query || pagesText.length === 0) {
@@ -120,6 +139,11 @@ function App() {
   const loadRequestIdRef = useRef(0)
   const isFullscreenRef = useRef(false)
   const priorSidebarOpenRef = useRef(true)
+  const readControlsVisibleRef = useRef(true)
+  const readHideTimerRef = useRef(null)
+  const isHoveringReadControlsRef = useRef(false)
+  const isMobileOverlayOpenRef = useRef(false)
+  const prevMobileOverlayOpenRef = useRef(false)
 
   const speechControllerRef = useRef(null)
   const pageTextCacheRef = useRef(new Map())
@@ -145,15 +169,20 @@ function App() {
   const [currentPage, setCurrentPage] = useState(1)
   const [viewMode, setViewMode] = useState('single')
   const [showCoverPage, setShowCoverPage] = useState(true)
-  const [fitMode, setFitMode] = useState('fit-page')
+  const [fitMode, setFitMode] = useState(() =>
+    isMobileViewport() ? 'fit-width' : 'fit-page',
+  )
   const [marginCrop, setMarginCrop] = useState('off')
   const [scale, setScale] = useState(1)
-  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [sidebarOpen, setSidebarOpen] = useState(() => !isMobileViewport())
   const [sidebarTab, setSidebarTab] = useState('pages')
+  const [isMobileScreen, setIsMobileScreen] = useState(() => isMobileViewport())
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false)
+  const [mobileAudioSheetOpen, setMobileAudioSheetOpen] = useState(false)
+  const [readControlsVisible, setReadControlsVisible] = useState(true)
   const [bookmarks, setBookmarks] = useState([])
   const [resumeBanner, setResumeBanner] = useState(null)
   const [isFullscreen, setIsFullscreen] = useState(false)
-  const [fullscreenSession, setFullscreenSession] = useState(0)
   const [searchQuery, setSearchQuery] = useState('')
   const [pagesText, setPagesText] = useState([])
   const [hasExtractedText, setHasExtractedText] = useState(false)
@@ -1317,6 +1346,10 @@ function App() {
       return
     }
     setSpeechNotice('')
+    if (isLocalNeuralVoiceId(selectedVoiceUri)) {
+      // Unlock the persistent HTMLAudioElement synchronously inside the Play tap gesture.
+      controller.unlock()
+    }
     speakSpreadQueue(spread)
   }, [
     pdfDocument,
@@ -1324,6 +1357,7 @@ function App() {
     isOcrRunning,
     speechStatus,
     spread,
+    selectedVoiceUri,
     getSpeechController,
     speakSpreadQueue,
   ])
@@ -1762,6 +1796,9 @@ function App() {
         const remainingInSpread = currentSpread.filter(
           (pageNum) => pageNum >= activeSpeechPageRef.current,
         )
+        if (isLocalNeuralVoiceId(nextVoiceUri)) {
+          getSpeechController().unlock()
+        }
         speakSpreadQueue(remainingInSpread, {
           voiceUriOverride: nextVoiceUri,
           startChunkIndex: activeSpeechChunkIndexRef.current,
@@ -1776,6 +1813,7 @@ function App() {
       numPages,
       viewMode,
       showCoverPage,
+      getSpeechController,
       speakSpreadQueue,
     ],
   )
@@ -1818,9 +1856,31 @@ function App() {
     }
     priorSidebarOpenRef.current = sidebarOpen
     isFullscreenRef.current = true
+    isHoveringReadControlsRef.current = false
+    isMobileOverlayOpenRef.current = false
     setSidebarOpen(false)
-    setFullscreenSession((prev) => prev + 1)
+    setMobileToolsOpen(false)
+    setMobileAudioSheetOpen(false)
+    setReadControlsVisible(true)
+    readControlsVisibleRef.current = true
     setIsFullscreen(true)
+    if (readHideTimerRef.current !== null) {
+      window.clearTimeout(readHideTimerRef.current)
+      readHideTimerRef.current = null
+    }
+    // Start the auto-hide timer immediately on entry (touch devices never emit mousemove).
+    readHideTimerRef.current = window.setTimeout(() => {
+      readHideTimerRef.current = null
+      if (
+        !isFullscreenRef.current ||
+        isHoveringReadControlsRef.current ||
+        isMobileOverlayOpenRef.current
+      ) {
+        return
+      }
+      readControlsVisibleRef.current = false
+      setReadControlsVisible(false)
+    }, READ_MODE_HIDE_DELAY_MS)
 
     const target = rootContainerRef.current
     if (target && typeof target.requestFullscreen === 'function') {
@@ -1842,6 +1902,15 @@ function App() {
       return
     }
     isFullscreenRef.current = false
+    isHoveringReadControlsRef.current = false
+    if (readHideTimerRef.current !== null) {
+      window.clearTimeout(readHideTimerRef.current)
+      readHideTimerRef.current = null
+    }
+    readControlsVisibleRef.current = true
+    setReadControlsVisible(true)
+    setMobileToolsOpen(false)
+    setMobileAudioSheetOpen(false)
     setIsFullscreen(false)
     setSidebarOpen(priorSidebarOpenRef.current)
 
@@ -1859,6 +1928,134 @@ function App() {
       }
     }
   }, [])
+
+  const clearReadHideTimer = useCallback(() => {
+    if (readHideTimerRef.current !== null) {
+      window.clearTimeout(readHideTimerRef.current)
+      readHideTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleReadHide = useCallback(
+    (delayMs = READ_MODE_HIDE_DELAY_MS) => {
+      clearReadHideTimer()
+      if (
+        !isFullscreenRef.current ||
+        isHoveringReadControlsRef.current ||
+        isMobileOverlayOpenRef.current
+      ) {
+        return
+      }
+      readHideTimerRef.current = window.setTimeout(() => {
+        readHideTimerRef.current = null
+        if (
+          !isFullscreenRef.current ||
+          isHoveringReadControlsRef.current ||
+          isMobileOverlayOpenRef.current
+        ) {
+          return
+        }
+        readControlsVisibleRef.current = false
+        setReadControlsVisible(false)
+      }, delayMs)
+    },
+    [clearReadHideTimer],
+  )
+
+  const revealReadControls = useCallback(
+    (delayMs = READ_MODE_HIDE_DELAY_MS) => {
+      readControlsVisibleRef.current = true
+      setReadControlsVisible(true)
+      scheduleReadHide(delayMs)
+    },
+    [scheduleReadHide],
+  )
+
+  const hideReadControlsNow = useCallback(() => {
+    clearReadHideTimer()
+    readControlsVisibleRef.current = false
+    setReadControlsVisible(false)
+  }, [clearReadHideTimer])
+
+  const toggleReadControls = useCallback(() => {
+    if (!isFullscreenRef.current) {
+      return
+    }
+    if (readControlsVisibleRef.current) {
+      hideReadControlsNow()
+    } else {
+      revealReadControls(READ_MODE_TAP_REVEAL_DELAY_MS)
+    }
+  }, [hideReadControlsNow, revealReadControls])
+
+  const handleReadControlsPointerEnter = useCallback(
+    (event) => {
+      if (!supportsFineHover() || event?.pointerType !== 'mouse') {
+        return
+      }
+      isHoveringReadControlsRef.current = true
+      clearReadHideTimer()
+      readControlsVisibleRef.current = true
+      setReadControlsVisible(true)
+    },
+    [clearReadHideTimer],
+  )
+
+  const handleReadControlsPointerLeave = useCallback(
+    (event) => {
+      if (!supportsFineHover() || event?.pointerType !== 'mouse') {
+        return
+      }
+      isHoveringReadControlsRef.current = false
+      scheduleReadHide(READ_MODE_HIDE_DELAY_MS)
+    },
+    [scheduleReadHide],
+  )
+
+  const isMobileOverlayOpen =
+    isMobileScreen && (sidebarOpen || mobileToolsOpen || mobileAudioSheetOpen)
+  const effectiveReadControlsVisible =
+    readControlsVisible || isMobileOverlayOpen
+
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      typeof window.matchMedia !== 'function'
+    ) {
+      return undefined
+    }
+    const mql = window.matchMedia('(max-width: 767px)')
+    const onChange = (event) => setIsMobileScreen(event.matches)
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', onChange)
+      return () => mql.removeEventListener('change', onChange)
+    }
+    mql.addListener(onChange)
+    return () => mql.removeListener(onChange)
+  }, [])
+
+  useEffect(() => {
+    const wasOpen = prevMobileOverlayOpenRef.current
+    isMobileOverlayOpenRef.current = isMobileOverlayOpen
+    prevMobileOverlayOpenRef.current = isMobileOverlayOpen
+
+    if (!isFullscreen) {
+      return
+    }
+    if (isMobileOverlayOpen) {
+      clearReadHideTimer()
+      readControlsVisibleRef.current = true
+    } else if (wasOpen) {
+      scheduleReadHide(READ_MODE_HIDE_DELAY_MS)
+    }
+  }, [
+    isFullscreen,
+    isMobileOverlayOpen,
+    clearReadHideTimer,
+    scheduleReadHide,
+  ])
+
+  useEffect(() => () => clearReadHideTimer(), [clearReadHideTimer])
 
   const handlePageChange = useCallback(
     (nextPage) => {
@@ -1878,6 +2075,16 @@ function App() {
       setCurrentPage(clamped)
     },
     [numPages, currentPage, stopSpeech],
+  )
+
+  const handleSidebarSelectPage = useCallback(
+    (nextPage) => {
+      handlePageChange(nextPage)
+      if (isMobileViewport()) {
+        setSidebarOpen(false)
+      }
+    },
+    [handlePageChange],
   )
 
   const handleToggleBookmark = useCallback(() => {
@@ -2060,9 +2267,18 @@ function App() {
         const savedState = loadDocState(nextDocKey, loaded.numPages)
         const savedBookmarks = loadBookmarks(nextDocKey, loaded.numPages)
 
+        const mobile = isMobileViewport()
         const restoredPage = savedState ? savedState.page : 1
-        const restoredViewMode = savedState ? savedState.viewMode : viewMode
-        const restoredFitMode = savedState ? savedState.fitMode : 'fit-page'
+        const restoredViewMode = mobile
+          ? 'single'
+          : savedState
+            ? savedState.viewMode
+            : viewMode
+        const restoredFitMode = mobile
+          ? 'fit-width'
+          : savedState
+            ? savedState.fitMode
+            : 'fit-page'
         const restoredOcrMode = savedState
           ? savedState.ocrMode
           : loadDefaultOcrMode()
@@ -2096,6 +2312,9 @@ function App() {
         setCurrentPage(restoredPage)
         setViewMode(restoredViewMode)
         setFitMode(restoredFitMode)
+        if (mobile) {
+          setSidebarOpen(false)
+        }
         setOcrMode(restoredOcrMode)
         setOcrLang(restoredOcrLang)
         setMarginCrop(restoredMarginCrop)
@@ -2200,11 +2419,13 @@ function App() {
     <div
       ref={rootContainerRef}
       className={`${theme === 'dark' ? 'dark' : ''} ${
-        isFullscreen ? 'fixed inset-0 z-50 h-screen w-screen' : ''
+        isFullscreen
+          ? 'fixed inset-0 z-50 h-dvh w-screen md:h-screen'
+          : ''
       }`}
     >
       <div
-        className="flex h-screen flex-col bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100"
+        className="flex h-dvh flex-col bg-slate-100 text-slate-900 md:h-screen dark:bg-slate-950 dark:text-slate-100"
         data-has-bytes={pdfBytes ? 'true' : 'false'}
       >
         <input
@@ -2216,100 +2437,112 @@ function App() {
           aria-label="Open PDF file"
         />
 
-        {!isFullscreen && (
-          <Toolbar
-            fileName={fileName}
-            hasDocument={Boolean(pdfDocument)}
-            currentPage={currentPage}
-            numPages={numPages}
-            spread={spread}
-            viewMode={viewMode}
-            showCoverPage={showCoverPage}
-            fitMode={fitMode}
-            marginCrop={marginCrop}
-            scale={scale}
-            sidebarOpen={sidebarOpen}
-            isCurrentPageBookmarked={isCurrentPageBookmarked}
-            searchQuery={searchQuery}
-            matchCount={matches.length}
-            activeMatchIndex={activeMatchIndex}
-            isSearching={
-              Boolean(pdfDocument) &&
-              searchQuery.trim().length > 0 &&
-              !hasExtractedText &&
-              !textExtractError
+        <Toolbar
+          fileName={fileName}
+          hasDocument={Boolean(pdfDocument)}
+          currentPage={currentPage}
+          numPages={numPages}
+          spread={spread}
+          viewMode={viewMode}
+          showCoverPage={showCoverPage}
+          fitMode={fitMode}
+          marginCrop={marginCrop}
+          scale={scale}
+          sidebarOpen={sidebarOpen}
+          isFullscreen={isFullscreen}
+          readControlsVisible={effectiveReadControlsVisible}
+          mobileToolsOpen={mobileToolsOpen}
+          mobileAudioSheetOpen={mobileAudioSheetOpen}
+          onMobileToolsOpenChange={setMobileToolsOpen}
+          onMobileAudioSheetOpenChange={setMobileAudioSheetOpen}
+          onControlsPointerEnter={handleReadControlsPointerEnter}
+          onControlsPointerLeave={handleReadControlsPointerLeave}
+          onControlsActivity={() => {
+            if (isFullscreen) {
+              revealReadControls(READ_MODE_HIDE_DELAY_MS)
             }
-            isScannedNoText={isScannedNoText}
-            speechSupported={speechSupported}
-            speechPanelOpen={speechPanelOpen}
-            speechStatus={speechStatus}
-            speechVoices={speechVoices}
-            localTtsStatus={localTtsStatus}
-            selectedVoiceUri={selectedVoiceUri}
-            speechRate={speechRate}
-            activeAudioBucket={activeAudioBucket}
-            autoTurnPage={autoTurnPage}
-            speechPage={speechPage}
-            speechChunkIndex={speechChunkIndex}
-            speechChunkTotal={speechChunkTotal}
-            speechNotice={speechNotice}
-            ocrLang={ocrLang}
-            ocrMode={ocrMode}
-            proofreadStatus={proofreadStatus}
-            aiFixEnabled={aiFixEnabled}
-            isProofreading={isProofreading}
-            speechPreviewAiStatus={speechPreviewAiStatus}
-            speechPreviewAiError={speechPreviewAiError}
-            isOcrRunning={isOcrRunning}
-            ocrProgress={ocrProgress}
-            copiedSuccess={copiedSuccess}
-            speechPreviewOpen={speechPreviewOpen}
-            speechPreviewChunks={speechPreviewChunks}
-            healthStatus={healthStatus}
-            theme={theme}
-            onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
-            onRequestOpenFile={() => fileInputRef.current?.click()}
-            onPageChange={handlePageChange}
-            onPrevSpread={handlePrevSpread}
-            onNextSpread={handleNextSpread}
-            onToggleBookmark={handleToggleBookmark}
-            onViewModeChange={(nextMode) => {
-              stopSpeech({ clearNotice: true })
-              setViewMode(nextMode)
-            }}
-            onToggleCoverPage={() => {
-              stopSpeech({ clearNotice: true })
-              setShowCoverPage((prev) => !prev)
-            }}
-            onZoomIn={handleZoomIn}
-            onZoomOut={handleZoomOut}
-            onFitPage={handleFitPage}
-            onFitWidth={handleFitWidth}
-            onChangeMarginCrop={setMarginCrop}
-            onSearchChange={handleSearchChange}
-            onPrevMatch={handlePrevMatch}
-            onNextMatch={handleNextMatch}
-            onToggleSpeechPanel={() => setSpeechPanelOpen((prev) => !prev)}
-            onSpeechTogglePlay={handleSpeechTogglePlay}
-            onSpeechStop={() => stopSpeech({ clearNotice: true })}
-            onSelectVoice={handleVoiceChange}
-            onChangeSpeechRate={handleSpeechRateChange}
-            onChangeOcrLang={handleOcrLangChange}
-            onChangeOcrMode={handleOcrModeChange}
-            onToggleAiFix={handleToggleAiFix}
-            onToggleAutoTurn={() => setAutoTurnPage((prev) => !prev)}
-            onCopyPageText={handleCopyPageText}
-            onToggleSpeechPreview={handleToggleSpeechPreview}
-            onDismissSpeechNotice={() => setSpeechNotice('')}
-            onEnterFullscreen={enterFullscreen}
-            onToggleTheme={() =>
-              setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
-            }
-          />
-        )}
+          }}
+          isCurrentPageBookmarked={isCurrentPageBookmarked}
+          searchQuery={searchQuery}
+          matchCount={matches.length}
+          activeMatchIndex={activeMatchIndex}
+          isSearching={
+            Boolean(pdfDocument) &&
+            searchQuery.trim().length > 0 &&
+            !hasExtractedText &&
+            !textExtractError
+          }
+          isScannedNoText={isScannedNoText}
+          speechSupported={speechSupported}
+          speechPanelOpen={speechPanelOpen}
+          speechStatus={speechStatus}
+          speechVoices={speechVoices}
+          localTtsStatus={localTtsStatus}
+          selectedVoiceUri={selectedVoiceUri}
+          speechRate={speechRate}
+          activeAudioBucket={activeAudioBucket}
+          autoTurnPage={autoTurnPage}
+          speechPage={speechPage}
+          speechChunkIndex={speechChunkIndex}
+          speechChunkTotal={speechChunkTotal}
+          speechNotice={speechNotice}
+          ocrLang={ocrLang}
+          ocrMode={ocrMode}
+          proofreadStatus={proofreadStatus}
+          aiFixEnabled={aiFixEnabled}
+          isProofreading={isProofreading}
+          speechPreviewAiStatus={speechPreviewAiStatus}
+          speechPreviewAiError={speechPreviewAiError}
+          isOcrRunning={isOcrRunning}
+          ocrProgress={ocrProgress}
+          copiedSuccess={copiedSuccess}
+          speechPreviewOpen={speechPreviewOpen}
+          speechPreviewChunks={speechPreviewChunks}
+          healthStatus={healthStatus}
+          theme={theme}
+          onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
+          onRequestOpenFile={() => fileInputRef.current?.click()}
+          onPageChange={handlePageChange}
+          onPrevSpread={handlePrevSpread}
+          onNextSpread={handleNextSpread}
+          onToggleBookmark={handleToggleBookmark}
+          onViewModeChange={(nextMode) => {
+            stopSpeech({ clearNotice: true })
+            setViewMode(nextMode)
+          }}
+          onToggleCoverPage={() => {
+            stopSpeech({ clearNotice: true })
+            setShowCoverPage((prev) => !prev)
+          }}
+          onZoomIn={handleZoomIn}
+          onZoomOut={handleZoomOut}
+          onFitPage={handleFitPage}
+          onFitWidth={handleFitWidth}
+          onChangeMarginCrop={setMarginCrop}
+          onSearchChange={handleSearchChange}
+          onPrevMatch={handlePrevMatch}
+          onNextMatch={handleNextMatch}
+          onToggleSpeechPanel={() => setSpeechPanelOpen((prev) => !prev)}
+          onSpeechTogglePlay={handleSpeechTogglePlay}
+          onSpeechStop={() => stopSpeech({ clearNotice: true })}
+          onSelectVoice={handleVoiceChange}
+          onChangeSpeechRate={handleSpeechRateChange}
+          onChangeOcrLang={handleOcrLangChange}
+          onChangeOcrMode={handleOcrModeChange}
+          onToggleAiFix={handleToggleAiFix}
+          onToggleAutoTurn={() => setAutoTurnPage((prev) => !prev)}
+          onCopyPageText={handleCopyPageText}
+          onToggleSpeechPreview={handleToggleSpeechPreview}
+          onDismissSpeechNotice={() => setSpeechNotice('')}
+          onEnterFullscreen={enterFullscreen}
+          onExitFullscreen={exitFullscreen}
+          onToggleTheme={() =>
+            setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
+          }
+        />
 
         <div className="flex min-h-0 flex-1">
-          {!isFullscreen && (
+          {(!isFullscreen || isMobileScreen) && (
             <ThumbnailSidebar
               isOpen={sidebarOpen}
               activeTab={sidebarTab}
@@ -2319,10 +2552,11 @@ function App() {
               currentPage={currentPage}
               spread={spread}
               bookmarks={bookmarks}
-              onSelectPage={handlePageChange}
+              onSelectPage={handleSidebarSelectPage}
               onToggleBookmark={handleToggleBookmark}
               onUpdateBookmarkLabel={handleUpdateBookmarkLabel}
               onDeleteBookmark={handleDeleteBookmark}
+              onClose={() => setSidebarOpen(false)}
             />
           )}
 
@@ -2336,7 +2570,12 @@ function App() {
             marginCrop={marginCrop}
             scale={scale}
             isFullscreen={isFullscreen}
-            fullscreenSession={fullscreenSession}
+            controlsVisible={effectiveReadControlsVisible}
+            onRevealControls={() => revealReadControls(READ_MODE_HIDE_DELAY_MS)}
+            onToggleControls={toggleReadControls}
+            onControlsPointerEnter={handleReadControlsPointerEnter}
+            onControlsPointerLeave={handleReadControlsPointerLeave}
+            hasMobileBottomBar={Boolean(pdfDocument) && !isFullscreen}
             pageMatchCounts={pageMatchCounts}
             resumeBanner={resumeBanner}
             speechSupported={speechSupported}

@@ -173,6 +173,7 @@ function ThumbnailSidebar({
   onToggleBookmark,
   onUpdateBookmarkLabel,
   onDeleteBookmark,
+  onClose,
 }) {
   const scrollRootRef = useRef(null)
   const [editingBookmarkId, setEditingBookmarkId] = useState(null)
@@ -207,69 +208,87 @@ function ThumbnailSidebar({
   }
 
   return (
-    <aside
-      aria-hidden={!isOpen}
-      className={`flex shrink-0 flex-col overflow-hidden bg-slate-50 transition-[width,opacity] duration-200 dark:bg-slate-900/90 ${
-        isOpen
-          ? 'w-52 border-r border-slate-200 opacity-100 dark:border-slate-800'
-          : 'pointer-events-none w-0 border-r-0 opacity-0'
-      }`}
-    >
-      <div className="flex h-9 w-52 shrink-0 items-center border-b border-slate-200 px-1.5 dark:border-slate-800">
+    <>
+      {isOpen && (
         <div
-          role="tablist"
-          aria-label="Sidebar view"
-          className="grid w-full grid-cols-2 gap-1"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'pages'}
-            onClick={() => onTabChange('pages')}
-            className={`inline-flex cursor-pointer items-center justify-center gap-1 rounded px-1.5 py-1 text-[11px] font-semibold uppercase tracking-wide transition ${
-              activeTab === 'pages'
-                ? 'bg-indigo-600 text-white dark:bg-indigo-500'
-                : 'text-slate-500 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800'
-            }`}
-          >
-            <PanelLeft className="h-3 w-3" />
-            <span>Pages</span>
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'bookmarks'}
-            onClick={() => onTabChange('bookmarks')}
-            className={`inline-flex cursor-pointer items-center justify-center gap-1 rounded px-1.5 py-1 text-[11px] font-semibold uppercase tracking-wide transition ${
-              activeTab === 'bookmarks'
-                ? 'bg-indigo-600 text-white dark:bg-indigo-500'
-                : 'text-slate-500 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800'
-            }`}
-          >
-            <Bookmark className="h-3 w-3" />
-            <span>Marks</span>
-            {bookmarks.length > 0 && (
-              <span
-                className={`rounded-full px-1 text-[10px] tabular-nums ${
-                  activeTab === 'bookmarks'
-                    ? 'bg-white/25 text-white'
-                    : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-                }`}
-              >
-                {bookmarks.length}
-              </span>
-            )}
-          </button>
-        </div>
-      </div>
-
-      <div
-        ref={scrollRootRef}
-        className={`w-52 flex-1 space-y-2.5 overflow-y-auto p-3 ${
-          activeTab === 'pages' ? '' : 'hidden'
+          aria-hidden="true"
+          onClick={onClose}
+          className="fixed inset-0 z-30 bg-black/40 md:hidden"
+        />
+      )}
+      <aside
+        aria-hidden={!isOpen}
+        className={`fixed inset-y-0 left-0 z-40 flex w-72 max-w-[82vw] shrink-0 flex-col overflow-hidden bg-slate-50 pt-[env(safe-area-inset-top)] shadow-2xl transition-transform duration-200 dark:bg-slate-900/95 md:static md:z-auto md:max-w-none md:translate-x-0 md:pt-0 md:shadow-none md:transition-[width,opacity] dark:md:bg-slate-900/90 ${
+          isOpen
+            ? 'translate-x-0 border-r border-slate-200 opacity-100 dark:border-slate-800 md:w-52'
+            : 'pointer-events-none -translate-x-full border-r-0 opacity-0 md:w-0'
         }`}
       >
+        <div className="flex h-11 w-full shrink-0 items-center gap-1 border-b border-slate-200 px-2 md:h-9 md:w-52 md:gap-0 md:px-1.5 dark:border-slate-800">
+          <div
+            role="tablist"
+            aria-label="Sidebar view"
+            className="grid flex-1 grid-cols-2 gap-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'pages'}
+              onClick={() => onTabChange('pages')}
+              className={`inline-flex cursor-pointer items-center justify-center gap-1 rounded px-1.5 py-1 text-[11px] font-semibold uppercase tracking-wide transition ${
+                activeTab === 'pages'
+                  ? 'bg-indigo-600 text-white dark:bg-indigo-500'
+                  : 'text-slate-500 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800'
+              }`}
+            >
+              <PanelLeft className="h-3 w-3" />
+              <span>Pages</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'bookmarks'}
+              onClick={() => onTabChange('bookmarks')}
+              className={`inline-flex cursor-pointer items-center justify-center gap-1 rounded px-1.5 py-1 text-[11px] font-semibold uppercase tracking-wide transition ${
+                activeTab === 'bookmarks'
+                  ? 'bg-indigo-600 text-white dark:bg-indigo-500'
+                  : 'text-slate-500 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Bookmark className="h-3 w-3" />
+              <span>Marks</span>
+              {bookmarks.length > 0 && (
+                <span
+                  className={`rounded-full px-1 text-[10px] tabular-nums ${
+                    activeTab === 'bookmarks'
+                      ? 'bg-white/25 text-white'
+                      : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                  }`}
+                >
+                  {bookmarks.length}
+                </span>
+              )}
+            </button>
+          </div>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close sidebar"
+              className="shrink-0 cursor-pointer rounded-md p-1.5 text-slate-500 transition hover:bg-slate-200/70 hover:text-slate-800 md:hidden dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+
+        <div
+          ref={scrollRootRef}
+          className={`w-full flex-1 space-y-2.5 overflow-y-auto p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:w-52 md:pb-3 ${
+            activeTab === 'pages' ? '' : 'hidden'
+          }`}
+        >
         {!pdfDocument || numPages === 0 ? (
           <div className="flex h-full flex-col items-center justify-center p-4 text-center text-xs text-slate-400 dark:text-slate-500">
             <Layers className="mb-2 h-6 w-6 text-slate-300 dark:text-slate-700" />
@@ -295,7 +314,7 @@ function ThumbnailSidebar({
       </div>
 
       {activeTab === 'bookmarks' && (
-        <div className="flex w-52 flex-1 flex-col overflow-y-auto p-2.5">
+        <div className="flex w-full flex-1 flex-col overflow-y-auto p-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] md:w-52 md:pb-2.5">
           {!pdfDocument || numPages === 0 ? (
             <div className="flex h-full flex-col items-center justify-center p-4 text-center text-xs text-slate-400 dark:text-slate-500">
               <Bookmark className="mb-2 h-6 w-6 text-slate-300 dark:text-slate-700" />
@@ -448,6 +467,7 @@ function ThumbnailSidebar({
         </div>
       )}
     </aside>
+    </>
   )
 }
 

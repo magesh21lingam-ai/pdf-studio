@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronLeft,
   ChevronRight,
@@ -29,7 +29,14 @@ const SPREAD_GUTTER_WIDTH = 6 // slim spine border + frame padding in Book mode
 const FIT_ROUNDING_MARGIN = 4
 const MIN_SCALE = 0.2
 const MAX_SCALE = 4.0
-const IDLE_HIDE_DELAY_MS = 2500
+
+function supportsFineHover() {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(hover: hover) and (pointer: fine)').matches
+  )
+}
 
 function clampFitScale(value) {
   return Math.min(MAX_SCALE, Math.max(MIN_SCALE, Number(value.toFixed(4))))
@@ -146,7 +153,12 @@ function PdfCanvasView({
   marginCrop,
   scale,
   isFullscreen,
-  fullscreenSession,
+  controlsVisible = true,
+  onRevealControls,
+  onToggleControls,
+  onControlsPointerEnter,
+  onControlsPointerLeave,
+  hasMobileBottomBar = false,
   pageMatchCounts,
   resumeBanner,
   speechSupported,
@@ -176,8 +188,7 @@ function PdfCanvasView({
   onExitFullscreen,
 }) {
   const containerRef = useRef(null)
-  const idleTimerRef = useRef(null)
-  const isHoveringPillRef = useRef(false)
+  const swipeStartRef = useRef(null)
 
   const [containerSize, setContainerSize] = useState({ width: 0, height: 0 })
   const [spreadMetrics, setSpreadMetrics] = useState({
@@ -188,56 +199,12 @@ function PdfCanvasView({
   })
   const [isDragging, setIsDragging] = useState(false)
   const [renderError, setRenderError] = useState('')
-  const [hiddenSession, setHiddenSession] = useState(0)
-
-  const controlsVisible = !isFullscreen || hiddenSession !== fullscreenSession
 
   const spread = useMemo(
     () => getVisibleSpread(currentPage, numPages, viewMode, showCoverPage),
     [currentPage, numPages, viewMode, showCoverPage],
   )
   const spreadKey = spread.join('-')
-
-  const clearIdleTimer = useCallback(() => {
-    if (idleTimerRef.current !== null) {
-      window.clearTimeout(idleTimerRef.current)
-      idleTimerRef.current = null
-    }
-  }, [])
-
-  const scheduleIdleHide = useCallback(() => {
-    clearIdleTimer()
-    if (!isFullscreen || isHoveringPillRef.current) {
-      return
-    }
-    idleTimerRef.current = window.setTimeout(() => {
-      setHiddenSession(fullscreenSession)
-      idleTimerRef.current = null
-    }, IDLE_HIDE_DELAY_MS)
-  }, [isFullscreen, fullscreenSession, clearIdleTimer])
-
-  const revealControls = useCallback(() => {
-    setHiddenSession(0)
-    scheduleIdleHide()
-  }, [scheduleIdleHide])
-
-  useEffect(() => {
-    if (!isFullscreen) {
-      clearIdleTimer()
-      return undefined
-    }
-
-    idleTimerRef.current = window.setTimeout(() => {
-      if (!isHoveringPillRef.current) {
-        setHiddenSession(fullscreenSession)
-      }
-      idleTimerRef.current = null
-    }, IDLE_HIDE_DELAY_MS)
-
-    return () => {
-      clearIdleTimer()
-    }
-  }, [isFullscreen, fullscreenSession, clearIdleTimer])
 
   useEffect(() => {
     const container = containerRef.current
@@ -379,16 +346,95 @@ function PdfCanvasView({
   const zoomPercent = Math.round(effectiveScale * 100)
   const showFloatingControls = isFullscreen && controlsVisible
 
+  function handleTouchStart(event) {
+    if (!pdfDocument || event.touches.length !== 1) {
+      swipeStartRef.current = null
+      return
+    }
+    const targetEl =
+      event.target instanceof HTMLElement ? event.target : null
+    if (
+      targetEl?.closest?.('button, input, select, textarea, a, [role="button"]')
+    ) {
+      swipeStartRef.current = null
+      return
+    }
+    const container = containerRef.current
+    const canHorizontallyPan = container
+      ? container.scrollWidth > container.clientWidth + 4
+      : false
+    const touch = event.touches[0]
+    swipeStartRef.current = {
+      x: touch.clientX,
+      y: touch.clientY,
+      scrollLeft: container?.scrollLeft ?? 0,
+      scrollTop: container?.scrollTop ?? 0,
+      canPan: canHorizontallyPan,
+    }
+  }
+
+  function handleTouchEnd(event) {
+    const start = swipeStartRef.current
+    swipeStartRef.current = null
+    if (!start || !pdfDocument || event.changedTouches.length !== 1) {
+      return
+    }
+    const container = containerRef.current
+    const scrolledX = container
+      ? Math.abs(container.scrollLeft - start.scrollLeft) > 4
+      : false
+    const scrolledY = container
+      ? Math.abs(container.scrollTop - start.scrollTop) > 4
+      : false
+    const touch = event.changedTouches[0]
+    const dx = touch.clientX - start.x
+    const dy = touch.clientY - start.y
+    if (!start.canPan && !scrolledX && Math.abs(dx) > 60 && Math.abs(dy) < 45) {
+      if (dx < 0 && canGoNext) {
+        onNextSpread()
+      } else if (dx > 0 && canGoPrev) {
+        onPrevSpread()
+      }
+      return
+    }
+    // Kindle-style tap-to-toggle in Read Mode (clean tap, never on swipe or scroll).
+    if (
+      isFullscreen &&
+      !scrolledX &&
+      !scrolledY &&
+      Math.abs(dx) < 12 &&
+      Math.abs(dy) < 12
+    ) {
+      onToggleControls?.()
+    }
+  }
+
+  function handleTouchCancel() {
+    swipeStartRef.current = null
+  }
+
+  function handleMouseMove() {
+    if (isFullscreen && supportsFineHover()) {
+      onRevealControls?.()
+    }
+  }
+
   return (
     <main
       ref={containerRef}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      onMouseMove={isFullscreen ? revealControls : undefined}
-      onTouchStart={isFullscreen ? revealControls : undefined}
+      onMouseMove={isFullscreen ? handleMouseMove : undefined}
+      onTouchStart={handleTouchStart}
+      onTouchEnd={handleTouchEnd}
+      onTouchCancel={handleTouchCancel}
       className={`relative flex flex-1 overflow-auto bg-slate-100 transition-colors dark:bg-slate-950 ${
-        isFullscreen ? 'p-1' : 'p-2'
+        isFullscreen
+          ? 'p-1'
+          : hasMobileBottomBar
+            ? 'p-2 pb-[calc(4.5rem+env(safe-area-inset-bottom))] md:pb-2'
+            : 'p-2'
       } ${isFullscreen && !controlsVisible ? 'cursor-none' : ''} ${
         isDragging ? 'ring-2 ring-inset ring-indigo-500' : ''
       }`}
@@ -405,7 +451,9 @@ function PdfCanvasView({
       {pdfDocument && spreadMatches > 0 && (
         <div
           className={`pointer-events-none fixed left-1/2 z-10 -translate-x-1/2 rounded-full border border-amber-300 bg-amber-50/95 px-3 py-0.5 text-xs font-medium text-amber-800 shadow-sm dark:border-amber-700 dark:bg-amber-950/90 dark:text-amber-200 ${
-            isFullscreen ? 'top-3' : 'top-14'
+            isFullscreen
+              ? 'top-3'
+              : 'top-[calc(3.5rem+env(safe-area-inset-top))] md:top-14'
           }`}
         >
           {spreadMatches} {spreadMatches === 1 ? 'match' : 'matches'} in view
@@ -420,8 +468,8 @@ function PdfCanvasView({
                 ? 'top-10'
                 : 'top-3'
               : spreadMatches > 0
-                ? 'top-22'
-                : 'top-14'
+                ? 'top-[calc(5.5rem+env(safe-area-inset-top))] md:top-22'
+                : 'top-[calc(3.5rem+env(safe-area-inset-top))] md:top-14'
           }`}
         >
           <span>Resumed at p. {resumeBanner.page}</span>
@@ -444,7 +492,7 @@ function PdfCanvasView({
       )}
 
       {isFullscreen && pdfDocument && speechNotice && (
-        <div className="pointer-events-none fixed top-11 left-1/2 z-30 -translate-x-1/2 rounded-full border border-amber-300 bg-amber-50/95 px-3 py-1 text-xs font-medium text-amber-800 shadow-sm dark:border-amber-700 dark:bg-amber-950/90 dark:text-amber-200">
+        <div className="pointer-events-none fixed top-11 left-1/2 z-30 hidden -translate-x-1/2 rounded-full border border-amber-300 bg-amber-50/95 px-3 py-1 text-xs font-medium text-amber-800 shadow-sm md:block dark:border-amber-700 dark:bg-amber-950/90 dark:text-amber-200">
           {speechNotice}
         </div>
       )}
@@ -456,11 +504,11 @@ function PdfCanvasView({
             disabled={!canGoPrev}
             onClick={(event) => {
               event.stopPropagation()
-              revealControls()
+              onRevealControls?.()
               onPrevSpread()
             }}
             aria-label="Previous spread edge button"
-            className="group fixed inset-y-0 left-0 z-20 flex w-12 items-center justify-start pl-2 focus:outline-none disabled:pointer-events-none"
+            className="group fixed inset-y-0 left-0 z-20 hidden w-12 items-center justify-start pl-2 focus:outline-none disabled:pointer-events-none md:flex"
           >
             <span className="rounded-full bg-slate-900/45 p-1.5 text-white opacity-0 shadow-sm backdrop-blur-xs transition-opacity group-hover:opacity-100 dark:bg-slate-800/70">
               <ChevronLeft className="h-4 w-4" />
@@ -472,11 +520,11 @@ function PdfCanvasView({
             disabled={!canGoNext}
             onClick={(event) => {
               event.stopPropagation()
-              revealControls()
+              onRevealControls?.()
               onNextSpread()
             }}
             aria-label="Next spread edge button"
-            className="group fixed inset-y-0 right-4 z-20 flex w-12 items-center justify-end pr-2 focus:outline-none disabled:pointer-events-none"
+            className="group fixed inset-y-0 right-4 z-20 hidden w-12 items-center justify-end pr-2 focus:outline-none disabled:pointer-events-none md:flex"
           >
             <span className="rounded-full bg-slate-900/45 p-1.5 text-white opacity-0 shadow-sm backdrop-blur-xs transition-opacity group-hover:opacity-100 dark:bg-slate-800/70">
               <ChevronRight className="h-4 w-4" />
@@ -559,17 +607,10 @@ function PdfCanvasView({
 
       {isFullscreen && (
         <div
-          onMouseEnter={() => {
-            isHoveringPillRef.current = true
-            clearIdleTimer()
-            setHiddenSession(0)
-          }}
-          onMouseLeave={() => {
-            isHoveringPillRef.current = false
-            scheduleIdleHide()
-          }}
+          onPointerEnter={onControlsPointerEnter}
+          onPointerLeave={onControlsPointerLeave}
           onClick={(event) => event.stopPropagation()}
-          className={`fixed bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-slate-200/80 bg-white/88 px-3 py-1.5 text-xs text-slate-800 shadow-lg backdrop-blur-md transition-all duration-200 dark:border-slate-700/80 dark:bg-slate-900/88 dark:text-slate-100 ${
+          className={`fixed bottom-4 left-1/2 z-30 hidden -translate-x-1/2 items-center gap-1.5 rounded-full border border-slate-200/80 bg-white/88 px-3 py-1.5 text-xs text-slate-800 shadow-lg backdrop-blur-md transition-all duration-300 md:flex dark:border-slate-700/80 dark:bg-slate-900/88 dark:text-slate-100 ${
             showFloatingControls
               ? 'translate-y-0 opacity-100'
               : 'pointer-events-none translate-y-2 opacity-0'

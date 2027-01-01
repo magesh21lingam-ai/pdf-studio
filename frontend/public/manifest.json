@@ -1,0 +1,19 @@
+{
+  "name": "PDF Studio",
+  "short_name": "PDF Studio",
+  "description": "Local-first PDF reader and Tamil/English audiobook workbench",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f8fafc",
+  "theme_color": "#4f46e5",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

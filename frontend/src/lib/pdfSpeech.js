@@ -458,13 +458,20 @@ export function clampSpeechParams({ rate = 1, pitch = 1, volume = 1 } = {}) {
   }
 }
 
+// Valid 1-sample silent 44.1 kHz 16-bit mono PCM WAV (46 bytes) used to unlock
+// the persistent HTMLAudioElement synchronously inside a user tap gesture.
+const SILENT_UNLOCK_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQIAAAAAAA=='
+
 /**
  * Create a sequential playback controller supporting browser Web Speech API
- * and local offline Indic Tiny neural Tamil WAV synthesis (with gapless prefetch).
+ * and local offline Indic Tiny neural Tamil WAV synthesis (with gapless prefetch
+ * and a single persistent HTMLAudioElement for reliable mobile autoplay).
  */
 export function createSpeechController() {
   let sessionId = 0
   let activeUtterance = null
+  let sharedAudio = null
   let activeAudio = null
   let activeAudioUrl = null
   let activeBackendMode = 'browser' // 'browser' | 'neural'
@@ -475,6 +482,27 @@ export function createSpeechController() {
   let pendingResumeAction = null
   let status = 'idle'
   const prefetchedByIndex = new Map()
+
+  function ensureSharedAudio() {
+    if (
+      !sharedAudio &&
+      typeof window !== 'undefined' &&
+      typeof window.Audio === 'function'
+    ) {
+      sharedAudio = new window.Audio()
+      sharedAudio.preload = 'auto'
+    }
+    return sharedAudio
+  }
+
+  function detachAudioHandlers(audio) {
+    if (!audio) {
+      return
+    }
+    audio.onended = null
+    audio.onerror = null
+    audio.ontimeupdate = null
+  }
 
   function clearPendingPause() {
     if (pendingPauseTimerId !== null) {
@@ -531,7 +559,7 @@ export function createSpeechController() {
     }
   }
 
-  function cleanupNeuralResources() {
+  function cleanupNeuralResources({ resetMedia = false } = {}) {
     clearPendingPause()
     pendingResumeAction = null
     for (const entry of prefetchedByIndex.values()) {
@@ -548,17 +576,26 @@ export function createSpeechController() {
     prefetchedByIndex.clear()
 
     if (activeAudio) {
-      activeAudio.onended = null
-      activeAudio.onerror = null
-      activeAudio.ontimeupdate = null
+      detachAudioHandlers(activeAudio)
       try {
         activeAudio.pause()
-        activeAudio.removeAttribute('src')
-        activeAudio.load()
+        if (resetMedia) {
+          activeAudio.removeAttribute('src')
+          activeAudio.load()
+        }
       } catch {
         // Ignore media reset errors.
       }
       activeAudio = null
+    } else if (resetMedia && sharedAudio) {
+      detachAudioHandlers(sharedAudio)
+      try {
+        sharedAudio.pause()
+        sharedAudio.removeAttribute('src')
+        sharedAudio.load()
+      } catch {
+        // Ignore media reset errors.
+      }
     }
 
     if (activeAudioUrl) {
@@ -848,25 +885,41 @@ export function createSpeechController() {
 
       const audioUrl = result.url
       entry.url = null
-      const audio = new window.Audio(audioUrl)
+      const audio = ensureSharedAudio()
+      if (!audio) {
+        revokeBlobUrl(audioUrl)
+        cleanupNeuralResources()
+        activeOptions = null
+        activeCallbacks = null
+        status = 'idle'
+        callbacks.onError?.('Audio playback is unavailable in this browser.')
+        return
+      }
+
+      detachAudioHandlers(audio)
+      if (activeAudioUrl && activeAudioUrl !== audioUrl) {
+        revokeBlobUrl(activeAudioUrl)
+      }
+      audio.muted = false
+      audio.src = audioUrl
       activeAudio = audio
       activeAudioUrl = audioUrl
       activeChunkIsFallbackBrowser = false
 
       const releaseCurrentAudio = () => {
-        audio.onended = null
-        audio.onerror = null
-        audio.ontimeupdate = null
-        if (activeAudio === audio) {
-          activeAudio = null
+        if (activeAudioUrl !== audioUrl) {
+          return
         }
-        if (activeAudioUrl === audioUrl) {
-          activeAudioUrl = null
-        }
+        detachAudioHandlers(audio)
+        activeAudio = null
+        activeAudioUrl = null
         revokeBlobUrl(audioUrl)
       }
 
       audio.onended = () => {
+        if (activeAudioUrl !== audioUrl) {
+          return
+        }
         releaseCurrentAudio()
         if (activeSession !== sessionId) {
           return
@@ -875,6 +928,9 @@ export function createSpeechController() {
       }
 
       audio.onerror = () => {
+        if (activeAudioUrl !== audioUrl) {
+          return
+        }
         const mediaError = audio.error
         console.error('[TTS] Audio element playback error:', {
           voice: options.voiceId,
@@ -999,6 +1055,48 @@ export function createSpeechController() {
       return status
     },
 
+    unlock() {
+      if (status !== 'idle') {
+        return
+      }
+      const audio = ensureSharedAudio()
+      if (!audio) {
+        return
+      }
+      // Keep the same element alive and prime it synchronously within the click/tap gesture
+      // so mobile Chrome/Safari allow async chunk 2+ and Auto-turn playback.
+      const unlockSession = sessionId
+      detachAudioHandlers(audio)
+      try {
+        audio.muted = true
+        audio.src = SILENT_UNLOCK_WAV_DATA_URI
+        const playResult = audio.play()
+        if (playResult && typeof playResult.then === 'function') {
+          playResult
+            .then(() => {
+              if (!activeAudioUrl && sessionId === unlockSession) {
+                try {
+                  audio.pause()
+                } catch {
+                  // Ignore pause errors during unlock cleanup.
+                }
+                audio.muted = false
+              }
+            })
+            .catch(() => {
+              if (!activeAudioUrl) {
+                audio.muted = false
+              }
+            })
+        } else {
+          audio.pause()
+          audio.muted = false
+        }
+      } catch {
+        audio.muted = false
+      }
+    },
+
     start(chunks, options = {}, callbacks = {}) {
       const useLocalNeural = isLocalNeuralVoiceId(options.voiceId)
       if (!useLocalNeural && !isSpeechSupported()) {
@@ -1011,7 +1109,7 @@ export function createSpeechController() {
       sessionId += 1
       const currentSession = sessionId
       activeUtterance = null
-      cleanupNeuralResources()
+      cleanupNeuralResources({ resetMedia: false })
       if (isSpeechSupported()) {
         window.speechSynthesis.cancel()
       }
@@ -1033,6 +1131,7 @@ export function createSpeechController() {
       status = 'playing'
 
       if (useLocalNeural) {
+        ensureSharedAudio()
         activeBackendMode = 'neural'
         playNeuralChunkAt(
           chunks,
@@ -1110,7 +1209,7 @@ export function createSpeechController() {
       activeCallbacks = null
       status = 'idle'
       activeBackendMode = 'browser'
-      cleanupNeuralResources()
+      cleanupNeuralResources({ resetMedia: true })
       if (isSpeechSupported()) {
         window.speechSynthesis.cancel()
       }
