@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   BookOpen,
+  Bookmark,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
   Copy,
+  Crop,
   FileText,
   FolderOpen,
   Maximize,
@@ -30,6 +32,7 @@ import {
   formatVoiceLabel,
   partitionVoicesForSelector,
 } from '../lib/pdfSpeech'
+import { MARGIN_CROP_OPTIONS } from '../lib/readerStorage'
 
 const SPEECH_RATES = [0.75, 0.9, 1, 1.15, 1.25, 1.35, 1.5, 1.75, 2]
 
@@ -60,8 +63,10 @@ function Toolbar({
   viewMode,
   showCoverPage,
   fitMode,
+  marginCrop,
   scale,
   sidebarOpen,
+  isCurrentPageBookmarked,
   searchQuery,
   matchCount,
   activeMatchIndex,
@@ -71,8 +76,10 @@ function Toolbar({
   speechPanelOpen,
   speechStatus,
   speechVoices,
+  localTtsStatus,
   selectedVoiceUri,
   speechRate,
+  activeAudioBucket,
   autoTurnPage,
   speechPage,
   speechChunkIndex,
@@ -80,6 +87,11 @@ function Toolbar({
   speechNotice,
   ocrLang,
   ocrMode,
+  proofreadStatus,
+  aiFixEnabled,
+  isProofreading,
+  speechPreviewAiStatus,
+  speechPreviewAiError,
   isOcrRunning,
   ocrProgress,
   copiedSuccess,
@@ -92,12 +104,14 @@ function Toolbar({
   onPageChange,
   onPrevSpread,
   onNextSpread,
+  onToggleBookmark,
   onViewModeChange,
   onToggleCoverPage,
   onZoomIn,
   onZoomOut,
   onFitPage,
   onFitWidth,
+  onChangeMarginCrop,
   onSearchChange,
   onPrevMatch,
   onNextMatch,
@@ -108,6 +122,7 @@ function Toolbar({
   onChangeSpeechRate,
   onChangeOcrLang,
   onChangeOcrMode,
+  onToggleAiFix,
   onToggleAutoTurn,
   onCopyPageText,
   onToggleSpeechPreview,
@@ -201,6 +216,26 @@ function Toolbar({
       isOcrRunning ||
       Boolean(speechNotice))
   const { tamilVoices, otherVoices } = partitionVoicesForSelector(speechVoices)
+  const hasAiCapability = Boolean(
+    proofreadStatus?.available || proofreadStatus?.visionAvailable,
+  )
+  const aiFixActive = aiFixEnabled && hasAiCapability
+  const backendVoices =
+    localTtsStatus?.available && Array.isArray(localTtsStatus.voices)
+      ? localTtsStatus.voices
+      : []
+  const cloudNeuralVoices = backendVoices.filter(
+    (voice) =>
+      voice?.id?.startsWith('gemini-tts:') ||
+      (!voice?.id?.startsWith('indic-tiny:') &&
+        voice?.group === 'cloud_neural'),
+  )
+  const localNeuralVoices = backendVoices.filter(
+    (voice) =>
+      !voice?.id?.startsWith('gemini-tts:') &&
+      (voice?.id?.startsWith('indic-tiny:') ||
+        voice?.group === 'local_neural'),
+  )
 
   return (
     <header className="border-b border-slate-200 bg-white text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100">
@@ -293,6 +328,32 @@ function Toolbar({
             className="rounded p-1 text-slate-600 transition hover:bg-white disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-300 dark:hover:bg-slate-700"
           >
             <ChevronRight className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            disabled={!hasDocument}
+            onClick={onToggleBookmark}
+            aria-label={
+              isCurrentPageBookmarked ? 'Remove bookmark' : 'Bookmark page'
+            }
+            aria-pressed={isCurrentPageBookmarked}
+            title={
+              isCurrentPageBookmarked
+                ? 'Remove bookmark for this page (B)'
+                : 'Bookmark this page (B)'
+            }
+            className={`cursor-pointer rounded p-1 transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              isCurrentPageBookmarked && hasDocument
+                ? 'bg-amber-100 text-amber-600 hover:bg-amber-200/80 dark:bg-amber-950/70 dark:text-amber-400 dark:hover:bg-amber-900/70'
+                : 'text-slate-600 hover:bg-white dark:text-slate-300 dark:hover:bg-slate-700'
+            }`}
+          >
+            <Bookmark
+              className={`h-3.5 w-3.5 ${
+                isCurrentPageBookmarked && hasDocument ? 'fill-current' : ''
+              }`}
+            />
           </button>
         </div>
 
@@ -404,6 +465,26 @@ function Toolbar({
             <MoveHorizontal className="h-3.5 w-3.5" />
             <span className="hidden md:inline">Fit Width</span>
           </button>
+
+          <label
+            className="inline-flex items-center gap-1 rounded border-l border-slate-200 pl-1.5 pr-1 text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400"
+            title="Display-only margin crop (OCR and text extraction always read the full page)"
+          >
+            <Crop className="h-3.5 w-3.5 shrink-0" />
+            <select
+              aria-label="Margin crop"
+              disabled={!hasDocument}
+              value={marginCrop}
+              onChange={(event) => onChangeMarginCrop(event.target.value)}
+              className="cursor-pointer rounded bg-transparent py-0.5 text-xs font-medium text-slate-700 focus:outline-none disabled:cursor-not-allowed disabled:opacity-40 dark:bg-slate-800 dark:text-slate-200"
+            >
+              {MARGIN_CROP_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
       </div>
 
@@ -593,7 +674,16 @@ function Toolbar({
               <span>Stop</span>
             </button>
 
-            <label className="flex items-center gap-1.5">
+            <label
+              className="flex items-center gap-1.5"
+              title={`Voice preference saved per language (${
+                activeAudioBucket === 'ta'
+                  ? 'Tamil'
+                  : activeAudioBucket === 'en'
+                    ? 'English'
+                    : 'Other'
+              })`}
+            >
               <span className="text-slate-500 dark:text-slate-400">Voice</span>
               <select
                 aria-label="Speech voice"
@@ -602,6 +692,24 @@ function Toolbar({
                 className="max-w-48 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               >
                 <option value="">Auto (Tamil Natural / Local)</option>
+                {localNeuralVoices.length > 0 && (
+                  <optgroup label="Local Neural (Offline)">
+                    {localNeuralVoices.map((voice) => (
+                      <option key={voice.id} value={voice.id}>
+                        {voice.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {cloudNeuralVoices.length > 0 && (
+                  <optgroup label="Google Gemini 3.8 (Online · Human-like)">
+                    {cloudNeuralVoices.map((voice) => (
+                      <option key={voice.id} value={voice.id}>
+                        {voice.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
                 {tamilVoices.length > 0 && (
                   <optgroup label="Tamil Voices">
                     {tamilVoices.map((voice) => (
@@ -683,6 +791,33 @@ function Toolbar({
 
             <button
               type="button"
+              disabled={!hasAiCapability || isOcrRunning}
+              onClick={onToggleAiFix}
+              aria-pressed={aiFixActive}
+              title={
+                hasAiCapability
+                  ? aiFixActive
+                    ? proofreadStatus?.visionAvailable
+                      ? `AI Fix is On — scanned/broken-font pages use Gemini Vision OCR (${proofreadStatus.visionModel}) with Tesseract fallback`
+                      : `AI OCR Proofread is On — OCR page text is sent to ${proofreadStatus.provider} (${proofreadStatus.model})`
+                    : proofreadStatus?.visionAvailable
+                      ? `Send scanned/broken-font page images to Gemini Vision OCR (${proofreadStatus.visionModel}) when turned On (Off by default for privacy)`
+                      : `Send OCR page text to ${proofreadStatus.provider} (${proofreadStatus.model}) when turned On (Off by default for privacy)`
+                  : 'Set GEMINI_API_KEY or GROQ_API_KEY in backend/.env to enable AI Fix'
+              }
+              className={`cursor-pointer rounded-md border px-2 py-1 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                aiFixActive
+                  ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:border-emerald-400 dark:bg-emerald-950/60 dark:text-emerald-300'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
+              }`}
+            >
+              {isProofreading
+                ? 'AI Fix...'
+                : `AI Fix: ${aiFixActive ? 'On' : 'Off'}`}
+            </button>
+
+            <button
+              type="button"
               onClick={onToggleAutoTurn}
               aria-pressed={autoTurnPage}
               title="Automatically turn to the next page or spread when finished"
@@ -733,11 +868,17 @@ function Toolbar({
           <div className="flex items-center gap-2">
             {isOcrRunning ? (
               <span className="inline-flex items-center gap-1.5 rounded-md border border-indigo-300 bg-indigo-50 px-2 py-0.5 font-medium tabular-nums text-indigo-700 dark:border-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-200">
-                {ocrProgress.reason === 'broken-font'
-                  ? 'Broken font layer · '
-                  : ''}
-                OCR p. {ocrProgress.page} ·{' '}
-                {Math.round((ocrProgress.progress || 0) * 100)}%
+                {ocrProgress.reason === 'vision' ? (
+                  `AI Vision OCR p. ${ocrProgress.page}...`
+                ) : (
+                  <>
+                    {ocrProgress.reason === 'broken-font'
+                      ? 'Broken font layer · '
+                      : ''}
+                    OCR p. {ocrProgress.page} ·{' '}
+                    {Math.round((ocrProgress.progress || 0) * 100)}%
+                  </>
+                )}
               </span>
             ) : speechNotice ? (
               <span className="inline-flex items-center gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-amber-800 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200">
@@ -768,12 +909,28 @@ function Toolbar({
               Speech synthesis text preview (p.{' '}
               {speechStatus !== 'idle' ? speechPage : currentPage} ·{' '}
               {speechPreviewChunks.length}{' '}
-              {speechPreviewChunks.length === 1 ? 'chunk' : 'chunks'})
+              {speechPreviewChunks.length === 1 ? 'chunk' : 'chunks'}
+              {speechPreviewAiStatus === 'vision'
+                ? ' · AI Vision'
+                : speechPreviewAiStatus === 'vision-error'
+                  ? ` · ${speechPreviewAiError || 'AI Vision error'} · using Tesseract`
+                  : speechPreviewAiStatus === 'fixed'
+                    ? ' · AI fixed'
+                    : speechPreviewAiStatus === 'fallback'
+                      ? ' · AI fallback'
+                      : speechPreviewAiStatus === 'pending'
+                        ? ' · AI fixing...'
+                        : ''}
+              )
             </span>
           </div>
           <div className="max-h-28 overflow-y-auto rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 leading-relaxed whitespace-pre-wrap text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">
             {speechPreviewChunks.length > 0
-              ? speechPreviewChunks.join('\n\n')
+              ? speechPreviewChunks
+                  .map((chunk) =>
+                    typeof chunk === 'string' ? chunk : chunk.text,
+                  )
+                  .join('\n\n')
               : 'No normalized speech text loaded for this page yet. Click Play or Copy page text (OCR runs automatically on scanned pages).'}
           </div>
         </div>

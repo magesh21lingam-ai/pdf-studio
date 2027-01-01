@@ -226,12 +226,19 @@ export function renderPageToCanvas({
  *
  * @param {import('pdfjs-dist').PDFDocumentProxy} pdfDocument
  * @param {number} pageNumber
+ * @param {{ docKey?: string, docTitle?: string }} [options]
  * @returns {Promise<string>}
  */
-export async function extractPageText(pdfDocument, pageNumber) {
+export async function extractPageText(pdfDocument, pageNumber, options = {}) {
   const page = await pdfDocument.getPage(pageNumber)
+  const viewport = page.getViewport({ scale: 1 })
   const textContent = await page.getTextContent()
-  return reconstructPageTextFromItems(textContent.items)
+  return reconstructPageTextFromItems(textContent.items, {
+    viewportHeight: viewport.height,
+    docKey: options?.docKey || '',
+    pageNumber,
+    docTitle: options?.docTitle || '',
+  })
 }
 
 /**

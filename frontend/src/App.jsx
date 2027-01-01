@@ -5,13 +5,23 @@ import Toolbar from './components/Toolbar'
 import {
   clearOcrCache,
   getCachedOcrText,
+  getCachedProofreadResult,
+  getCachedVisionOcrText,
   ocrPdfPage,
+  proofreadOcrText,
   terminateOcrWorker,
+  visionOcrPdfPage,
 } from './lib/pdfOcr'
 import {
+  batchItemsForGeminiSpeech,
+  chunkItemsForSpeech,
   chunkTextForSpeech,
+  containsTamilText,
   createSpeechController,
   getAvailableVoices,
+  isBackendTtsVoiceId,
+  isGeminiTtsVoiceId,
+  isLocalNeuralVoiceId,
   isSpeechSupported,
   resolveVoiceForText,
   subscribeToVoicesChanged,
@@ -25,65 +35,34 @@ import {
   getVisibleSpread,
   loadPdfDocument,
 } from './lib/pdfViewer'
+import {
+  getDocumentKey,
+  getSpeechLanguageBucket,
+  loadAudioPrefs,
+  loadBookmarks,
+  loadDefaultOcrLang,
+  loadDefaultOcrMode,
+  loadDocState,
+  MARGIN_CROP_OPTIONS,
+  removeBookmark,
+  saveAudioPref,
+  saveDocState,
+  toggleBookmark,
+  updateBookmarkLabel,
+} from './lib/readerStorage'
 import { detectGarbledText, joinCrossPageHyphen } from './lib/speechText'
 
 const MIN_SCALE = 0.2
 const MAX_SCALE = 4.0
 const SCALE_STEP = 0.25
-const SPEECH_RATE_STORAGE_KEY = 'pdf-studio.speechRateV2'
-const LEGACY_SPEECH_RATE_STORAGE_KEY = 'pdf-studio.speechRate'
+const DOC_STATE_SAVE_DEBOUNCE_MS = 400
 const OCR_LANG_STORAGE_KEY = 'pdf-studio.ocrLang'
 const OCR_MODE_STORAGE_KEY = 'pdf-studio.ocrMode'
-const VALID_SPEECH_RATES = new Set([0.75, 0.9, 1, 1.15, 1.25, 1.35, 1.5, 1.75, 2])
-const VALID_OCR_LANGS = new Set(['tam', 'tam+eng', 'eng'])
-const VALID_OCR_MODES = new Set(['auto', 'always', 'text-only'])
 const EMPTY_OCR_NOTICE =
   'No readable text found on this page (even after OCR).'
 const TEXT_ONLY_EMPTY_NOTICE =
   'No readable text on this page (OCR disabled in Text only mode).'
 const MISSING_TAMIL_VOICE_NOTICE = 'No Tamil voice installed in Windows/browser.'
-
-function readStoredSpeechRate() {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) {
-      return 1
-    }
-    const raw = window.localStorage.getItem(SPEECH_RATE_STORAGE_KEY)
-    if (!raw) {
-      // Clear legacy pre-calibration speed key once so a saved 1.5x does not stack with localTamil 1.5x.
-      window.localStorage.removeItem(LEGACY_SPEECH_RATE_STORAGE_KEY)
-      return 1
-    }
-    const parsed = Number.parseFloat(raw)
-    return VALID_SPEECH_RATES.has(parsed) ? parsed : 1
-  } catch {
-    return 1
-  }
-}
-
-function readStoredOcrLang() {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) {
-      return 'tam+eng'
-    }
-    const raw = window.localStorage.getItem(OCR_LANG_STORAGE_KEY)
-    return raw && VALID_OCR_LANGS.has(raw) ? raw : 'tam+eng'
-  } catch {
-    return 'tam+eng'
-  }
-}
-
-function readStoredOcrMode() {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) {
-      return 'auto'
-    }
-    const raw = window.localStorage.getItem(OCR_MODE_STORAGE_KEY)
-    return raw && VALID_OCR_MODES.has(raw) ? raw : 'auto'
-  } catch {
-    return 'auto'
-  }
-}
 
 function clampScale(value) {
   return Math.min(MAX_SCALE, Math.max(MIN_SCALE, Number(value.toFixed(2))))
@@ -93,11 +72,12 @@ function isEditableTarget(target) {
   if (!(target instanceof HTMLElement)) {
     return false
   }
-  return (
+  return Boolean(
     target.isContentEditable ||
-    target.tagName === 'INPUT' ||
-    target.tagName === 'TEXTAREA' ||
-    target.tagName === 'SELECT'
+      target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.closest?.('[contenteditable="true"], [contenteditable=""]'),
   )
 }
 
@@ -151,9 +131,13 @@ function App() {
   const activeSpeechPageRef = useRef(1)
   const activeSpeechChunkIndexRef = useRef(0)
   const copyTimerRef = useRef(null)
+  const docStateHydratedRef = useRef('')
+  const docStateSaveTimerRef = useRef(null)
+  const latestDocStateRef = useRef(null)
 
   const [theme, setTheme] = useState('light')
   const [healthStatus, setHealthStatus] = useState('checking')
+  const [docKey, setDocKey] = useState('')
   const [fileName, setFileName] = useState('')
   const [fileFingerprint, setFileFingerprint] = useState('')
   const [pdfBytes, setPdfBytes] = useState(null)
@@ -163,8 +147,12 @@ function App() {
   const [viewMode, setViewMode] = useState('single')
   const [showCoverPage, setShowCoverPage] = useState(true)
   const [fitMode, setFitMode] = useState('fit-page')
+  const [marginCrop, setMarginCrop] = useState('off')
   const [scale, setScale] = useState(1)
   const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [sidebarTab, setSidebarTab] = useState('pages')
+  const [bookmarks, setBookmarks] = useState([])
+  const [resumeBanner, setResumeBanner] = useState(null)
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [fullscreenSession, setFullscreenSession] = useState(0)
   const [searchQuery, setSearchQuery] = useState('')
@@ -175,14 +163,33 @@ function App() {
   const [isLoadingDocument, setIsLoadingDocument] = useState(false)
   const [loadError, setLoadError] = useState('')
 
-  const speechSupported = isSpeechSupported()
+  const browserSpeechSupported = isSpeechSupported()
   const [speechVoices, setSpeechVoices] = useState(() => getAvailableVoices())
+  const [localTtsStatus, setLocalTtsStatus] = useState({
+    available: false,
+    engine: 'indic-tiny-tts-tamil',
+    voices: [],
+    error: null,
+  })
+  const speechSupported = browserSpeechSupported || localTtsStatus.available
   const [speechPanelOpen, setSpeechPanelOpen] = useState(false)
   const [speechStatus, setSpeechStatus] = useState('idle')
-  const [selectedVoiceUri, setSelectedVoiceUri] = useState('')
-  const [speechRate, setSpeechRate] = useState(() => readStoredSpeechRate())
-  const [ocrLang, setOcrLang] = useState(() => readStoredOcrLang())
-  const [ocrMode, setOcrMode] = useState(() => readStoredOcrMode())
+  const [audioPrefs, setAudioPrefs] = useState(() => loadAudioPrefs())
+  const [activePageSampleText, setActivePageSampleText] = useState('')
+  const [ocrLang, setOcrLang] = useState(() => loadDefaultOcrLang())
+  const [ocrMode, setOcrMode] = useState(() => loadDefaultOcrMode())
+  const [proofreadStatus, setProofreadStatus] = useState({
+    available: false,
+    provider: null,
+    model: null,
+    visionAvailable: false,
+    visionModel: null,
+  })
+  // Always default AI OCR Proofread to Off on fresh startup for privacy.
+  const [aiFixEnabled, setAiFixEnabled] = useState(false)
+  const [isProofreading, setIsProofreading] = useState(false)
+  const [speechPreviewAiStatus, setSpeechPreviewAiStatus] = useState('off')
+  const [speechPreviewAiError, setSpeechPreviewAiError] = useState('')
   const [autoTurnPage, setAutoTurnPage] = useState(true)
   const [speechPage, setSpeechPage] = useState(1)
   const [speechChunkIndex, setSpeechChunkIndex] = useState(0)
@@ -201,6 +208,43 @@ function App() {
   const spread = useMemo(
     () => getVisibleSpread(currentPage, numPages, viewMode, showCoverPage),
     [currentPage, numPages, viewMode, showCoverPage],
+  )
+
+  const activeAudioBucket = useMemo(
+    () => getSpeechLanguageBucket({ text: activePageSampleText, ocrLang }),
+    [activePageSampleText, ocrLang],
+  )
+
+  const activeBucketPrefs = audioPrefs[activeAudioBucket] || {
+    voiceName: '',
+    uiRate: 1,
+  }
+  const speechRate = activeBucketPrefs.uiRate
+
+  const matchedSavedVoice = useMemo(
+    () =>
+      activeBucketPrefs.voiceName &&
+      !isBackendTtsVoiceId(activeBucketPrefs.voiceName)
+        ? speechVoices.find(
+            (voice) => voice.name === activeBucketPrefs.voiceName,
+          ) || null
+        : null,
+    [speechVoices, activeBucketPrefs.voiceName],
+  )
+  const selectedVoiceUri = useMemo(() => {
+    const saved = activeBucketPrefs.voiceName
+    if (isBackendTtsVoiceId(saved)) {
+      const available =
+        localTtsStatus.available &&
+        localTtsStatus.voices.some((voice) => voice.id === saved)
+      return available ? saved : ''
+    }
+    return matchedSavedVoice ? matchedSavedVoice.voiceURI : ''
+  }, [activeBucketPrefs.voiceName, localTtsStatus, matchedSavedVoice])
+
+  const isCurrentPageBookmarked = useMemo(
+    () => bookmarks.some((item) => item.page === currentPage),
+    [bookmarks, currentPage],
   )
 
   const getSpeechController = useCallback(() => {
@@ -261,19 +305,97 @@ function App() {
     return () => controller.abort()
   }, [])
 
+  // Check local offline Tamil neural TTS availability alongside /api/health.
+  useEffect(() => {
+    const controller = new AbortController()
+
+    fetch('/api/tts/status', { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) {
+          return
+        }
+        const data = await response.json()
+        setLocalTtsStatus({
+          available: Boolean(data?.available),
+          engine: data?.engine || 'indic-tiny-tts-tamil',
+          voices: Array.isArray(data?.voices) ? data.voices : [],
+          error: data?.error || null,
+        })
+      })
+      .catch((error) => {
+        if (error?.name !== 'AbortError') {
+          setLocalTtsStatus({
+            available: false,
+            engine: 'indic-tiny-tts-tamil',
+            voices: [],
+            error: 'Unable to reach /api/tts/status.',
+          })
+        }
+      })
+
+    return () => controller.abort()
+  }, [])
+
+  // Check opt-in AI OCR proofread provider availability on startup.
+  useEffect(() => {
+    const controller = new AbortController()
+
+    fetch('/api/ocr/proofread/status', { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) {
+          return
+        }
+        const data = await response.json()
+        setProofreadStatus({
+          available: Boolean(data?.available),
+          provider: data?.provider || null,
+          model: data?.model || null,
+          visionAvailable: Boolean(data?.vision_available),
+          visionModel: data?.vision_model || null,
+        })
+      })
+      .catch((error) => {
+        if (error?.name !== 'AbortError') {
+          setProofreadStatus({
+            available: false,
+            provider: null,
+            model: null,
+            visionAvailable: false,
+            visionModel: null,
+          })
+        }
+      })
+
+    return () => controller.abort()
+  }, [])
+
   // Load browser speech synthesis voices and subscribe to async voice updates.
   useEffect(() => {
-    if (!speechSupported) {
+    if (!browserSpeechSupported) {
       return undefined
     }
     return subscribeToVoicesChanged((voices) => {
       setSpeechVoices(voices)
     })
-  }, [speechSupported])
+  }, [browserSpeechSupported])
 
   // Release active pdf.js document, OCR worker, timers, and speech on unmount.
   useEffect(() => {
+    const flushPendingDocState = () => {
+      if (docStateSaveTimerRef.current !== null) {
+        window.clearTimeout(docStateSaveTimerRef.current)
+        docStateSaveTimerRef.current = null
+      }
+      const pending = latestDocStateRef.current
+      if (pending?.docKey && docStateHydratedRef.current === pending.docKey) {
+        saveDocState(pending.docKey, pending.state)
+      }
+    }
+
+    window.addEventListener('beforeunload', flushPendingDocState)
     return () => {
+      window.removeEventListener('beforeunload', flushPendingDocState)
+      flushPendingDocState()
       speechControllerRef.current?.stop()
       ocrAbortControllerRef.current?.abort()
       prefetchAbortControllerRef.current?.abort()
@@ -287,6 +409,49 @@ function App() {
       }
     }
   }, [])
+
+  // Debounce saving per-document reading state (page, view/fit mode, OCR mode/lang, margin crop).
+  useEffect(() => {
+    if (!docKey || !pdfDocument || docStateHydratedRef.current !== docKey) {
+      return undefined
+    }
+
+    const nextState = {
+      page: currentPage,
+      viewMode,
+      fitMode,
+      ocrMode,
+      ocrLang,
+      marginCrop,
+    }
+    latestDocStateRef.current = { docKey, state: nextState }
+
+    if (docStateSaveTimerRef.current !== null) {
+      window.clearTimeout(docStateSaveTimerRef.current)
+    }
+
+    docStateSaveTimerRef.current = window.setTimeout(() => {
+      saveDocState(docKey, nextState, undefined, { numPages })
+      docStateSaveTimerRef.current = null
+    }, DOC_STATE_SAVE_DEBOUNCE_MS)
+
+    return () => {
+      if (docStateSaveTimerRef.current !== null) {
+        window.clearTimeout(docStateSaveTimerRef.current)
+        docStateSaveTimerRef.current = null
+      }
+    }
+  }, [
+    docKey,
+    pdfDocument,
+    numPages,
+    currentPage,
+    viewMode,
+    fitMode,
+    ocrMode,
+    ocrLang,
+    marginCrop,
+  ])
 
   // Sync reader mode state when browser native fullscreen exits (e.g., Esc).
   useEffect(() => {
@@ -313,12 +478,23 @@ function App() {
 
     for (const pageNum of spread) {
       if (pageTextCacheRef.current.has(pageNum)) {
+        if (pageNum === currentPage) {
+          const cachedText = pageTextCacheRef.current.get(pageNum)
+          queueMicrotask(() => {
+            if (!cancelled) {
+              setActivePageSampleText(cachedText)
+            }
+          })
+        }
         continue
       }
-      extractPageText(pdfDocument, pageNum)
+      extractPageText(pdfDocument, pageNum, { docKey, docTitle: fileName })
         .then((text) => {
           if (!cancelled) {
             pageTextCacheRef.current.set(pageNum, text)
+            if (pageNum === currentPage) {
+              setActivePageSampleText(text)
+            }
           }
         })
         .catch((error) => {
@@ -331,7 +507,7 @@ function App() {
     return () => {
       cancelled = true
     }
-  }, [pdfDocument, spread])
+  }, [pdfDocument, spread, currentPage, docKey, fileName])
 
   // Lazily extract searchable page text across the full PDF only when the user enters a search query.
   useEffect(() => {
@@ -366,14 +542,20 @@ function App() {
     return () => controller.abort()
   }, [pdfDocument, searchQuery, hasExtractedText, textExtractError])
 
-  const getOrExtractPageText = useCallback(async (doc, pageNumber) => {
-    if (pageTextCacheRef.current.has(pageNumber)) {
-      return pageTextCacheRef.current.get(pageNumber)
-    }
-    const text = await extractPageText(doc, pageNumber)
-    pageTextCacheRef.current.set(pageNumber, text)
-    return text
-  }, [])
+  const getOrExtractPageText = useCallback(
+    async (doc, pageNumber) => {
+      if (pageTextCacheRef.current.has(pageNumber)) {
+        return pageTextCacheRef.current.get(pageNumber)
+      }
+      const text = await extractPageText(doc, pageNumber, {
+        docKey,
+        docTitle: fileName,
+      })
+      pageTextCacheRef.current.set(pageNumber, text)
+      return text
+    },
+    [docKey, fileName],
+  )
 
   const resolvePageReadableText = useCallback(
     async (
@@ -383,17 +565,31 @@ function App() {
         ocrLang: activeOcrLang,
         ocrMode: activeOcrMode,
         fingerprint: activeFingerprint,
+        aiFixOverride = false,
+        docKeyOverride = '',
         allowInteractiveOcr = true,
         onCheckActive = () => true,
       },
     ) => {
       const nativeText = await getOrExtractPageText(doc, pageNumber)
       if (!onCheckActive()) {
-        return { text: '', usedOcr: false }
+        return {
+          text: '',
+          usedOcr: false,
+          usedVision: false,
+          visionFallback: false,
+          visionError: '',
+        }
       }
 
       if (activeOcrMode === 'text-only') {
-        return { text: nativeText, usedOcr: false }
+        return {
+          text: nativeText,
+          usedOcr: false,
+          usedVision: false,
+          visionFallback: false,
+          visionError: '',
+        }
       }
 
       const garbleCheck = detectGarbledText(nativeText)
@@ -402,9 +598,95 @@ function App() {
         chunkTextForSpeech(nativeText, undefined, { ocrLang: activeOcrLang })
           .length > 0
 
-      const shouldRunOcr = activeOcrMode === 'always' || !hasUsableNative
+      const cachedOcrEarly = getCachedOcrText(
+        activeFingerprint,
+        activeOcrLang,
+        pageNumber,
+      )
+      const shouldRunOcr =
+        activeOcrMode === 'always' ||
+        !hasUsableNative ||
+        cachedOcrEarly !== undefined
       if (!shouldRunOcr) {
-        return { text: nativeText, usedOcr: false }
+        return {
+          text: nativeText,
+          usedOcr: false,
+          usedVision: false,
+          visionFallback: false,
+          visionError: '',
+        }
+      }
+
+      const activeDocKey = docKeyOverride || docKey || activeFingerprint
+      let visionFallback = false
+      let visionError = ''
+
+      if (aiFixOverride && proofreadStatus.visionAvailable) {
+        const cachedVision = getCachedVisionOcrText(activeDocKey, pageNumber)
+        if (cachedVision !== undefined) {
+          return {
+            text: cachedVision,
+            usedOcr: true,
+            usedVision: true,
+            visionFallback: false,
+            visionError: '',
+          }
+        }
+
+        if (!allowInteractiveOcr) {
+          return {
+            text: '',
+            usedOcr: false,
+            usedVision: false,
+            visionFallback: false,
+            visionError: '',
+          }
+        }
+
+        if (ocrAbortControllerRef.current) {
+          ocrAbortControllerRef.current.abort()
+        }
+        const visionController = new AbortController()
+        ocrAbortControllerRef.current = visionController
+
+        setIsOcrRunning(true)
+        setOcrProgress({ page: pageNumber, progress: 0.5, reason: 'vision' })
+        setSpeechNotice('')
+
+        try {
+          const visionResult = await visionOcrPdfPage(doc, pageNumber, {
+            docKey: activeDocKey,
+            lang: activeOcrLang,
+            signal: visionController.signal,
+          })
+          if (!onCheckActive()) {
+            return {
+              text: '',
+              usedOcr: false,
+              usedVision: false,
+              visionFallback: false,
+              visionError: '',
+            }
+          }
+          if (!visionResult.fallback && visionResult.text.trim()) {
+            return {
+              text: visionResult.text,
+              usedOcr: true,
+              usedVision: true,
+              visionFallback: false,
+              visionError: '',
+            }
+          }
+          visionFallback = true
+          visionError = visionResult.status
+            ? `AI Vision error (${visionResult.status})`
+            : 'AI Vision error'
+          if (visionResult.error) {
+            visionError = `${visionError}: ${visionResult.error}`
+          }
+        } finally {
+          setIsOcrRunning(false)
+        }
       }
 
       const cachedOcr = getCachedOcrText(
@@ -413,11 +695,23 @@ function App() {
         pageNumber,
       )
       if (cachedOcr !== undefined) {
-        return { text: cachedOcr, usedOcr: true }
+        return {
+          text: cachedOcr,
+          usedOcr: true,
+          usedVision: false,
+          visionFallback,
+          visionError,
+        }
       }
 
       if (!allowInteractiveOcr) {
-        return { text: '', usedOcr: false }
+        return {
+          text: '',
+          usedOcr: false,
+          usedVision: false,
+          visionFallback,
+          visionError,
+        }
       }
 
       if (ocrAbortControllerRef.current) {
@@ -435,6 +729,8 @@ function App() {
         const ocrText = await ocrPdfPage(doc, pageNumber, {
           lang: activeOcrLang,
           fileFingerprint: activeFingerprint,
+          docKey: activeDocKey,
+          docTitle: fileName,
           isDigitalPage: garbleCheck.isGarbled,
           signal: ocrController.signal,
           onProgress: ({ progress }) => {
@@ -447,12 +743,18 @@ function App() {
             }
           },
         })
-        return { text: ocrText, usedOcr: true }
+        return {
+          text: ocrText,
+          usedOcr: true,
+          usedVision: false,
+          visionFallback,
+          visionError,
+        }
       } finally {
         setIsOcrRunning(false)
       }
     },
-    [getOrExtractPageText],
+    [getOrExtractPageText, docKey, fileName, proofreadStatus.visionAvailable],
   )
 
   const scheduleSingleNextPageOcrPrefetch = useCallback(
@@ -489,6 +791,8 @@ function App() {
         await ocrPdfPage(doc, nextPage, {
           lang,
           fileFingerprint: fingerprint,
+          docKey: docKey || fingerprint,
+          docTitle: fileName,
           isDigitalPage: garbleCheck.isGarbled,
           signal: controller.signal,
         })
@@ -498,17 +802,83 @@ function App() {
         }
       }
     },
-    [getOrExtractPageText],
+    [getOrExtractPageText, docKey, fileName],
+  )
+
+  const maybeProofreadOcrText = useCallback(
+    async ({
+      text,
+      usedOcr,
+      targetPage,
+      ocrLangOverride,
+      aiFixOverride,
+      docKeyOverride,
+      signal,
+    }) => {
+      if (
+        !aiFixOverride ||
+        !usedOcr ||
+        !proofreadStatus.available ||
+        !text.trim()
+      ) {
+        return { text, aiStatus: 'off' }
+      }
+
+      const activeDocKey = docKeyOverride || docKey || fileFingerprint
+      const cached = getCachedProofreadResult(
+        activeDocKey,
+        targetPage,
+        ocrLangOverride,
+        proofreadStatus.provider,
+        proofreadStatus.model,
+      )
+      if (cached) {
+        return {
+          text: cached.text,
+          aiStatus: cached.fallback
+            ? 'fallback'
+            : cached.changed
+              ? 'fixed'
+              : 'unchanged',
+        }
+      }
+
+      setIsProofreading(true)
+      setSpeechPreviewAiStatus('pending')
+      try {
+        const res = await proofreadOcrText({
+          text,
+          lang: ocrLangOverride,
+          docKey: activeDocKey,
+          pageNumber: targetPage,
+          provider: proofreadStatus.provider || '',
+          model: proofreadStatus.model || '',
+          signal,
+        })
+        return {
+          text: res.text,
+          aiStatus: res.fallback
+            ? 'fallback'
+            : res.changed
+              ? 'fixed'
+              : 'unchanged',
+        }
+      } finally {
+        setIsProofreading(false)
+      }
+    },
+    [proofreadStatus, docKey, fileFingerprint],
   )
 
   const speakSpreadQueue = useCallback(
     (
       pageQueue,
       {
-        rateOverride = speechRate,
-        voiceUriOverride = selectedVoiceUri,
+        rateOverride,
+        voiceUriOverride,
         ocrLangOverride = ocrLang,
         ocrModeOverride = ocrMode,
+        aiFixOverride = aiFixEnabled,
         autoTurnOverride = autoTurnPage,
         viewModeOverride = viewMode,
         showCoverOverride = showCoverPage,
@@ -537,10 +907,12 @@ function App() {
           ocrLang: ocrLangOverride,
           ocrMode: ocrModeOverride,
           fingerprint: fingerprintOverride,
+          aiFixOverride,
+          docKeyOverride: docKey || fingerprintOverride,
           allowInteractiveOcr,
           onCheckActive: () => speechSessionRef.current === session,
         })
-        return resolved.text
+        return resolved
       }
 
       const runQueue = async (remainingPages, chunkOffset) => {
@@ -549,9 +921,14 @@ function App() {
         }
 
         const [targetPage, ...restPages] = remainingPages
-        let rawText = ''
+        let resolvedEntry = {
+          text: '',
+          usedOcr: false,
+          usedVision: false,
+          visionFallback: false,
+        }
         try {
-          rawText = await resolveReadableText(targetPage, {
+          resolvedEntry = await resolveReadableText(targetPage, {
             allowInteractiveOcr: true,
           })
         } catch (error) {
@@ -576,6 +953,46 @@ function App() {
           return
         }
 
+        let rawText = resolvedEntry.text
+        let pageAiStatus = resolvedEntry.usedVision ? 'vision' : 'off'
+        let pageAiError = resolvedEntry.visionError || ''
+        if (
+          resolvedEntry.usedOcr &&
+          !resolvedEntry.usedVision &&
+          aiFixOverride &&
+          proofreadStatus.available
+        ) {
+          try {
+            const proofreadResult = await maybeProofreadOcrText({
+              text: rawText,
+              usedOcr: true,
+              targetPage,
+              ocrLangOverride,
+              aiFixOverride,
+              docKeyOverride: docKey || fingerprintOverride,
+            })
+            if (speechSessionRef.current !== session) {
+              return
+            }
+            rawText = proofreadResult.text
+            pageAiStatus = resolvedEntry.visionFallback
+              ? 'vision-error'
+              : proofreadResult.aiStatus
+          } catch (error) {
+            if (
+              error?.name === 'AbortError' ||
+              speechSessionRef.current !== session
+            ) {
+              return
+            }
+            pageAiStatus = resolvedEntry.visionFallback
+              ? 'vision-error'
+              : 'fallback'
+          }
+        } else if (resolvedEntry.visionFallback) {
+          pageAiStatus = 'vision-error'
+        }
+
         // Check for a trailing hyphen split across targetPage -> next sequential page.
         const nextSequentialPage =
           restPages.length > 0
@@ -591,17 +1008,21 @@ function App() {
           )
         ) {
           try {
-            const nextRawText = await resolveReadableText(nextSequentialPage, {
+            const nextEntry = await resolveReadableText(nextSequentialPage, {
               allowInteractiveOcr: restPages.length > 0,
             })
             if (speechSessionRef.current !== session) {
               return
             }
+            const nextRawText = nextEntry.text
             if (nextRawText) {
               const joined = joinCrossPageHyphen(rawText, nextRawText)
               if (joined.merged) {
                 rawText = joined.prevText
-                speechPageOverrides.set(nextSequentialPage, joined.nextText)
+                speechPageOverrides.set(nextSequentialPage, {
+                  text: joined.nextText,
+                  usedOcr: nextEntry.usedOcr,
+                })
               }
             }
           } catch (error) {
@@ -618,8 +1039,46 @@ function App() {
           return
         }
 
+        if (rawText.trim()) {
+          setActivePageSampleText(rawText)
+        }
+
+        const resolvedBucket = getSpeechLanguageBucket({
+          text: rawText,
+          ocrLang: ocrLangOverride,
+        })
+        const bucketPrefs = audioPrefs[resolvedBucket] || {
+          voiceName: '',
+          uiRate: 1,
+        }
+        const effectiveRate =
+          rateOverride !== undefined ? rateOverride : bucketPrefs.uiRate
+        let savedVoiceUri = ''
+        if (isBackendTtsVoiceId(bucketPrefs.voiceName)) {
+          const backendAvailable =
+            localTtsStatus.available &&
+            localTtsStatus.voices.some(
+              (item) => item.id === bucketPrefs.voiceName,
+            )
+          savedVoiceUri = backendAvailable ? bucketPrefs.voiceName : ''
+        } else if (bucketPrefs.voiceName) {
+          const savedVoiceMatch = speechVoices.find(
+            (item) => item.name === bucketPrefs.voiceName,
+          )
+          savedVoiceUri = savedVoiceMatch ? savedVoiceMatch.voiceURI : ''
+        }
+        const effectiveVoiceUri =
+          voiceUriOverride !== undefined ? voiceUriOverride : savedVoiceUri
+
+        const useLocalNeural = isLocalNeuralVoiceId(effectiveVoiceUri)
+        const useGeminiTts = isGeminiTtsVoiceId(effectiveVoiceUri)
+        const useBackendTts = useLocalNeural || useGeminiTts
         const speechOptions = { ocrLang: ocrLangOverride }
-        const chunks = chunkTextForSpeech(rawText, undefined, speechOptions)
+        const chunks = useGeminiTts
+          ? batchItemsForGeminiSpeech(rawText, speechOptions)
+          : useLocalNeural
+            ? chunkItemsForSpeech(rawText, 220, speechOptions)
+            : chunkItemsForSpeech(rawText, undefined, speechOptions)
 
         if (chunks.length === 0) {
           if (restPages.length > 0) {
@@ -637,11 +1096,13 @@ function App() {
           return
         }
 
-        const { voice, isTamil, missingTamilVoice } = resolveVoiceForText(
-          speechVoices,
-          rawText,
-          voiceUriOverride,
-        )
+        const { voice, isTamil, missingTamilVoice } = useBackendTts
+          ? {
+              voice: null,
+              isTamil: containsTamilText(rawText),
+              missingTamilVoice: false,
+            }
+          : resolveVoiceForText(speechVoices, rawText, effectiveVoiceUri)
 
         if (missingTamilVoice) {
           setSpeechStatus('idle')
@@ -651,17 +1112,23 @@ function App() {
           return
         }
 
-        // For local desktop Tamil voices, allow wider chunks so full clauses read smoothly.
+        // For local desktop Tamil browser voices, allow wider chunks so full clauses read smoothly.
         const finalChunks =
-          isTamil && voice?.localService
-            ? chunkTextForSpeech(rawText, 300, speechOptions)
+          !useBackendTts && isTamil && voice?.localService
+            ? chunkItemsForSpeech(rawText, 300, speechOptions)
             : chunks
+
+        const fallbackBrowserVoice = useLocalNeural
+          ? resolveVoiceForText(speechVoices, 'English', '').voice
+          : null
 
         activeSpeechChunksRef.current = finalChunks
         activeSpeechPageRef.current = targetPage
         activeSpeechChunkIndexRef.current = chunkOffset
 
         setSpeechPreviewChunks(finalChunks)
+        setSpeechPreviewAiStatus(pageAiStatus)
+        setSpeechPreviewAiError(pageAiError)
         setSpeechNotice('')
         setSpeechPage(targetPage)
         setSpeechChunkTotal(finalChunks.length)
@@ -671,8 +1138,10 @@ function App() {
         getSpeechController().start(
           finalChunks,
           {
-            rate: rateOverride,
+            rate: effectiveRate,
             voice,
+            voiceId: useBackendTts ? effectiveVoiceUri : undefined,
+            fallbackBrowserVoice,
             lang: isTamil ? voice?.lang || 'ta-IN' : voice?.lang,
             startIndex: chunkOffset,
           },
@@ -727,14 +1196,15 @@ function App() {
               if (speechSessionRef.current !== session) {
                 return
               }
+              console.error('Read Aloud error:', message)
               setSpeechStatus('idle')
               setSpeechNotice(message)
             },
           },
         )
 
-        // Prefetch OCR for only the single next page when Auto-turn is enabled.
-        if (autoTurnOverride) {
+        // Prefetch OCR for only the single next page when Auto-turn is enabled (skip Tesseract when Vision OCR is active).
+        if (autoTurnOverride && !(aiFixOverride && proofreadStatus.visionAvailable)) {
           const currentSpread = getVisibleSpread(
             targetPage,
             activeDoc.numPages,
@@ -768,15 +1238,20 @@ function App() {
     [
       speechSupported,
       speechVoices,
-      speechRate,
-      selectedVoiceUri,
+      localTtsStatus,
+      audioPrefs,
       ocrLang,
       ocrMode,
+      aiFixEnabled,
+      proofreadStatus.available,
+      proofreadStatus.visionAvailable,
+      docKey,
       autoTurnPage,
       viewMode,
       showCoverPage,
       fileFingerprint,
       resolvePageReadableText,
+      maybeProofreadOcrText,
       getSpeechController,
       scheduleSingleNextPageOcrPrefetch,
     ],
@@ -819,24 +1294,56 @@ function App() {
     setCopiedSuccess(false)
 
     try {
-      const { text } = await resolvePageReadableText(activeDoc, currentPage, {
+      const activeDocKey = docKey || fileFingerprint
+      const {
+        text: baseText,
+        usedOcr,
+        usedVision,
+        visionFallback,
+        visionError,
+      } = await resolvePageReadableText(activeDoc, currentPage, {
         ocrLang,
         ocrMode,
         fingerprint: fileFingerprint,
+        aiFixOverride: aiFixEnabled,
+        docKeyOverride: activeDocKey,
         allowInteractiveOcr: true,
       })
 
-      if (!text.trim()) {
+      if (!baseText.trim()) {
         setSpeechNotice(
           ocrMode === 'text-only' ? TEXT_ONLY_EMPTY_NOTICE : EMPTY_OCR_NOTICE,
         )
         return
       }
 
+      let text = baseText
+      let aiStatus = usedVision ? 'vision' : 'off'
+      const aiError = visionError || ''
+      if (usedOcr && !usedVision) {
+        const proofreadResult = await maybeProofreadOcrText({
+          text: baseText,
+          usedOcr: true,
+          targetPage: currentPage,
+          ocrLangOverride: ocrLang,
+          aiFixOverride: aiFixEnabled,
+          docKeyOverride: activeDocKey,
+        })
+        text = proofreadResult.text
+        aiStatus = visionFallback
+          ? 'vision-error'
+          : proofreadResult.aiStatus
+      } else if (visionFallback) {
+        aiStatus = 'vision-error'
+      }
+
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(text)
       }
+      setActivePageSampleText(text)
       setSpeechPreviewChunks(chunkTextForSpeech(text, undefined, { ocrLang }))
+      setSpeechPreviewAiStatus(aiStatus)
+      setSpeechPreviewAiError(aiError)
       setCopiedSuccess(true)
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current)
@@ -855,10 +1362,13 @@ function App() {
   }, [
     isOcrRunning,
     resolvePageReadableText,
+    maybeProofreadOcrText,
     currentPage,
+    docKey,
     fileFingerprint,
     ocrLang,
     ocrMode,
+    aiFixEnabled,
   ])
 
   const handleToggleSpeechPreview = useCallback(async () => {
@@ -876,6 +1386,7 @@ function App() {
         setSpeechPreviewChunks(
           chunkTextForSpeech(nativeText, undefined, { ocrLang }),
         )
+        setSpeechPreviewAiStatus('off')
         return
       }
       const garbleCheck = detectGarbledText(nativeText)
@@ -888,7 +1399,20 @@ function App() {
         setSpeechPreviewChunks(
           chunkTextForSpeech(nativeText, undefined, { ocrLang }),
         )
+        setSpeechPreviewAiStatus('off')
         return
+      }
+
+      const activeDocKey = docKey || fileFingerprint
+      if (aiFixEnabled && proofreadStatus.visionAvailable) {
+        const cachedVision = getCachedVisionOcrText(activeDocKey, currentPage)
+        if (cachedVision !== undefined) {
+          setSpeechPreviewChunks(
+            chunkTextForSpeech(cachedVision, undefined, { ocrLang }),
+          )
+          setSpeechPreviewAiStatus('vision')
+          return
+        }
       }
 
       const cachedOcr = getCachedOcrText(
@@ -896,11 +1420,23 @@ function App() {
         ocrLang,
         currentPage,
       )
-      setSpeechPreviewChunks(
-        cachedOcr !== undefined
-          ? chunkTextForSpeech(cachedOcr, undefined, { ocrLang })
-          : [],
-      )
+      if (cachedOcr === undefined) {
+        setSpeechPreviewChunks([])
+        setSpeechPreviewAiStatus('off')
+        setSpeechPreviewAiError('')
+        return
+      }
+
+      const { text, aiStatus } = await maybeProofreadOcrText({
+        text: cachedOcr,
+        usedOcr: true,
+        targetPage: currentPage,
+        ocrLangOverride: ocrLang,
+        aiFixOverride: aiFixEnabled,
+        docKeyOverride: activeDocKey,
+      })
+      setSpeechPreviewChunks(chunkTextForSpeech(text, undefined, { ocrLang }))
+      setSpeechPreviewAiStatus(aiStatus)
     } catch (error) {
       console.error('Failed to prepare speech preview:', error)
     }
@@ -908,24 +1444,222 @@ function App() {
     speechPreviewOpen,
     speechStatus,
     getOrExtractPageText,
+    maybeProofreadOcrText,
     currentPage,
+    docKey,
+    fileFingerprint,
+    proofreadStatus.visionAvailable,
+    ocrLang,
+    ocrMode,
+    aiFixEnabled,
+  ])
+
+  const handleToggleAiFix = useCallback(async () => {
+    const nextEnabled = !aiFixEnabled
+    setAiFixEnabled(nextEnabled)
+    setSpeechNotice('')
+
+    if (
+      (speechStatus === 'playing' || speechStatus === 'paused') &&
+      activeSpeechChunksRef.current.length > 0
+    ) {
+      const currentSpread = getVisibleSpread(
+        activeSpeechPageRef.current,
+        numPages,
+        viewMode,
+        showCoverPage,
+      )
+      const remainingInSpread = currentSpread.filter(
+        (pageNum) => pageNum >= activeSpeechPageRef.current,
+      )
+      speakSpreadQueue(remainingInSpread, {
+        aiFixOverride: nextEnabled,
+        startChunkIndex: activeSpeechChunkIndexRef.current,
+      })
+      return
+    }
+
+    // Idle: immediately refresh Speech text preview using Vision OCR cache / Vision OCR or Tesseract cache.
+    const activeDocKey = docKey || fileFingerprint
+    const cachedOcr = getCachedOcrText(fileFingerprint, ocrLang, currentPage)
+    const cachedVision = getCachedVisionOcrText(activeDocKey, currentPage)
+
+    if (!nextEnabled) {
+      if (cachedOcr !== undefined) {
+        setSpeechPreviewChunks(
+          chunkTextForSpeech(cachedOcr, undefined, { ocrLang }),
+        )
+        setSpeechPreviewAiStatus('off')
+        setSpeechPreviewAiError('')
+        return
+      }
+      if (cachedVision !== undefined) {
+        const activeDoc = pdfDocumentRef.current
+        if (activeDoc) {
+          try {
+            const nativeText = await getOrExtractPageText(
+              activeDoc,
+              currentPage,
+            )
+            const garbleCheck = detectGarbledText(nativeText)
+            const nativeChunks =
+              ocrMode === 'text-only' || !garbleCheck.isGarbled
+                ? chunkTextForSpeech(nativeText, undefined, { ocrLang })
+                : []
+            setSpeechPreviewChunks(nativeChunks)
+          } catch {
+            setSpeechPreviewChunks([])
+          }
+        } else {
+          setSpeechPreviewChunks([])
+        }
+      }
+      setSpeechPreviewAiStatus('off')
+      setSpeechPreviewAiError('')
+      return
+    }
+
+    if (proofreadStatus.visionAvailable) {
+      if (cachedVision !== undefined) {
+        setSpeechPreviewChunks(
+          chunkTextForSpeech(cachedVision, undefined, { ocrLang }),
+        )
+        setSpeechPreviewAiStatus('vision')
+        setSpeechPreviewAiError('')
+        return
+      }
+
+      const activeDoc = pdfDocumentRef.current
+      if (activeDoc && ocrMode !== 'text-only') {
+        try {
+          const nativeText = await getOrExtractPageText(activeDoc, currentPage)
+          const garbleCheck = detectGarbledText(nativeText)
+          const hasUsableNative =
+            !garbleCheck.isGarbled &&
+            chunkTextForSpeech(nativeText, undefined, { ocrLang }).length > 0
+          // Always invoke Vision OCR even when raw Tesseract text is already cached for this page.
+          const needsOcr =
+            ocrMode === 'always' || !hasUsableNative || cachedOcr !== undefined
+
+          if (needsOcr) {
+            if (ocrAbortControllerRef.current) {
+              ocrAbortControllerRef.current.abort()
+            }
+            const visionController = new AbortController()
+            ocrAbortControllerRef.current = visionController
+            setIsOcrRunning(true)
+            setOcrProgress({
+              page: currentPage,
+              progress: 0.5,
+              reason: 'vision',
+            })
+            setSpeechPreviewAiStatus('pending')
+            setSpeechPreviewAiError('')
+            let visionResult
+            try {
+              visionResult = await visionOcrPdfPage(activeDoc, currentPage, {
+                docKey: activeDocKey,
+                lang: ocrLang,
+                signal: visionController.signal,
+              })
+            } finally {
+              setIsOcrRunning(false)
+            }
+            if (!visionResult.fallback && visionResult.text.trim()) {
+              setActivePageSampleText(visionResult.text)
+              setSpeechPreviewChunks(
+                chunkTextForSpeech(visionResult.text, undefined, { ocrLang }),
+              )
+              setSpeechPreviewAiStatus('vision')
+              setSpeechPreviewAiError('')
+              return
+            }
+            const errorLabel = visionResult.status
+              ? `AI Vision error (${visionResult.status})${visionResult.error ? `: ${visionResult.error}` : ''}`
+              : `AI Vision error${visionResult.error ? `: ${visionResult.error}` : ''}`
+            setSpeechPreviewAiError(errorLabel)
+            // Vision failed: fall back to cached Tesseract (+ text proofread if available) while keeping error visible.
+            if (cachedOcr !== undefined) {
+              const { text } = await maybeProofreadOcrText({
+                text: cachedOcr,
+                usedOcr: true,
+                targetPage: currentPage,
+                ocrLangOverride: ocrLang,
+                aiFixOverride: true,
+                docKeyOverride: activeDocKey,
+              })
+              setSpeechPreviewChunks(
+                chunkTextForSpeech(text, undefined, { ocrLang }),
+              )
+            }
+            setSpeechPreviewAiStatus('vision-error')
+            return
+          }
+        } catch (error) {
+          if (error?.name === 'AbortError') {
+            return
+          }
+          console.error('Vision OCR toggle failed:', error)
+          setSpeechPreviewAiError(
+            `AI Vision error: ${error?.message || 'Unexpected error'}`,
+          )
+          setSpeechPreviewAiStatus('vision-error')
+          return
+        }
+      }
+    }
+
+    if (cachedOcr === undefined) {
+      return
+    }
+
+    try {
+      const { text, aiStatus } = await maybeProofreadOcrText({
+        text: cachedOcr,
+        usedOcr: true,
+        targetPage: currentPage,
+        ocrLangOverride: ocrLang,
+        aiFixOverride: true,
+        docKeyOverride: activeDocKey,
+      })
+      setSpeechPreviewChunks(chunkTextForSpeech(text, undefined, { ocrLang }))
+      setSpeechPreviewAiStatus(aiStatus)
+    } catch (error) {
+      console.error('AI proofread toggle failed:', error)
+      setSpeechPreviewChunks(
+        chunkTextForSpeech(cachedOcr, undefined, { ocrLang }),
+      )
+      setSpeechPreviewAiStatus('fallback')
+    }
+  }, [
+    aiFixEnabled,
+    speechStatus,
+    numPages,
+    viewMode,
+    showCoverPage,
+    speakSpreadQueue,
     fileFingerprint,
     ocrLang,
     ocrMode,
+    currentPage,
+    docKey,
+    proofreadStatus.visionAvailable,
+    getOrExtractPageText,
+    maybeProofreadOcrText,
   ])
 
   const handleSpeechRateChange = useCallback(
     (nextRate) => {
-      setSpeechRate(nextRate)
-      try {
-        window.localStorage?.setItem(SPEECH_RATE_STORAGE_KEY, String(nextRate))
-      } catch {
-        // Ignore storage errors in restricted browsing contexts.
-      }
+      const nextPrefs = saveAudioPref(activeAudioBucket, { uiRate: nextRate })
+      setAudioPrefs(nextPrefs)
       if (
         (speechStatus === 'playing' || speechStatus === 'paused') &&
         activeSpeechChunksRef.current.length > 0
       ) {
+        // Update Gemini 3.8 playbackRate live without restarting or re-calling the API.
+        if (speechControllerRef.current?.setLiveRate?.(nextRate)) {
+          return
+        }
         const currentSpread = getVisibleSpread(
           activeSpeechPageRef.current,
           numPages,
@@ -941,12 +1675,31 @@ function App() {
         })
       }
     },
-    [speechStatus, numPages, viewMode, showCoverPage, speakSpreadQueue],
+    [
+      activeAudioBucket,
+      speechStatus,
+      numPages,
+      viewMode,
+      showCoverPage,
+      speakSpreadQueue,
+    ],
   )
 
   const handleVoiceChange = useCallback(
     (nextVoiceUri) => {
-      setSelectedVoiceUri(nextVoiceUri)
+      let nextVoiceName = ''
+      if (isBackendTtsVoiceId(nextVoiceUri)) {
+        nextVoiceName = nextVoiceUri
+      } else if (nextVoiceUri) {
+        const matched = speechVoices.find(
+          (item) => item.voiceURI === nextVoiceUri,
+        )
+        nextVoiceName = matched ? matched.name : ''
+      }
+      const nextPrefs = saveAudioPref(activeAudioBucket, {
+        voiceName: nextVoiceName,
+      })
+      setAudioPrefs(nextPrefs)
       setSpeechNotice('')
       if (
         (speechStatus === 'playing' || speechStatus === 'paused') &&
@@ -961,13 +1714,27 @@ function App() {
         const remainingInSpread = currentSpread.filter(
           (pageNum) => pageNum >= activeSpeechPageRef.current,
         )
+        const switchingBatchMode =
+          isGeminiTtsVoiceId(selectedVoiceUri) !==
+          isGeminiTtsVoiceId(nextVoiceUri)
         speakSpreadQueue(remainingInSpread, {
           voiceUriOverride: nextVoiceUri,
-          startChunkIndex: activeSpeechChunkIndexRef.current,
+          startChunkIndex: switchingBatchMode
+            ? 0
+            : activeSpeechChunkIndexRef.current,
         })
       }
     },
-    [speechStatus, numPages, viewMode, showCoverPage, speakSpreadQueue],
+    [
+      speechVoices,
+      activeAudioBucket,
+      speechStatus,
+      selectedVoiceUri,
+      numPages,
+      viewMode,
+      showCoverPage,
+      speakSpreadQueue,
+    ],
   )
 
   const handleOcrLangChange = useCallback(
@@ -1059,11 +1826,52 @@ function App() {
       if (clamped !== currentPage) {
         stopSpeech({ clearNotice: true })
         setSpeechPreviewChunks([])
+        setSpeechPreviewAiStatus('off')
+        setSpeechPreviewAiError('')
+      }
+      if (clamped === 1) {
+        setResumeBanner(null)
       }
       setCurrentPage(clamped)
     },
     [numPages, currentPage, stopSpeech],
   )
+
+  const handleToggleBookmark = useCallback(() => {
+    if (!docKey || !numPages) {
+      return
+    }
+    const result = toggleBookmark(docKey, currentPage, numPages)
+    setBookmarks(result.bookmarks)
+  }, [docKey, currentPage, numPages])
+
+  const handleUpdateBookmarkLabel = useCallback(
+    (bookmarkId, label) => {
+      if (!docKey || !numPages) {
+        return
+      }
+      setBookmarks(updateBookmarkLabel(docKey, bookmarkId, label, numPages))
+    },
+    [docKey, numPages],
+  )
+
+  const handleDeleteBookmark = useCallback(
+    (bookmarkId) => {
+      if (!docKey || !numPages) {
+        return
+      }
+      setBookmarks(removeBookmark(docKey, bookmarkId, numPages))
+    },
+    [docKey, numPages],
+  )
+
+  const handleCycleMarginCrop = useCallback(() => {
+    setMarginCrop((prev) => {
+      const idx = MARGIN_CROP_OPTIONS.findIndex((item) => item.id === prev)
+      const nextIdx = (idx + 1) % MARGIN_CROP_OPTIONS.length
+      return MARGIN_CROP_OPTIONS[nextIdx].id
+    })
+  }, [])
 
   const handlePrevSpread = useCallback(() => {
     if (!numPages) {
@@ -1079,7 +1887,7 @@ function App() {
     handlePageChange(getNextSpreadPage(spread, numPages))
   }, [numPages, spread, handlePageChange])
 
-  // Keyboard shortcuts: F for Fullscreen Reader Mode, Esc fallback exit, arrows/PageUp/PageDown for spreads.
+  // Keyboard shortcuts: Arrow/j/k navigation, b bookmark, f fullscreen, Space play/pause.
   useEffect(() => {
     function handleKeyDown(event) {
       if (event.ctrlKey || event.metaKey || event.altKey) {
@@ -1113,10 +1921,38 @@ function App() {
         return
       }
 
-      if (event.key === 'ArrowLeft' || event.key === 'PageUp') {
+      if (event.key === 'b' || event.key === 'B') {
+        event.preventDefault()
+        handleToggleBookmark()
+        return
+      }
+
+      if (event.code === 'Space' || event.key === ' ') {
+        const targetEl = event.target instanceof HTMLElement ? event.target : null
+        if (targetEl?.closest?.('button, [role="button"], a')) {
+          return
+        }
+        if (speechSupported && !isOcrRunning) {
+          event.preventDefault()
+          handleSpeechTogglePlay()
+        }
+        return
+      }
+
+      if (
+        event.key === 'ArrowLeft' ||
+        event.key === 'PageUp' ||
+        event.key === 'k' ||
+        event.key === 'K'
+      ) {
         event.preventDefault()
         handlePrevSpread()
-      } else if (event.key === 'ArrowRight' || event.key === 'PageDown') {
+      } else if (
+        event.key === 'ArrowRight' ||
+        event.key === 'PageDown' ||
+        event.key === 'j' ||
+        event.key === 'J'
+      ) {
         event.preventDefault()
         handleNextSpread()
       }
@@ -1126,16 +1962,30 @@ function App() {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [
     pdfDocument,
+    speechSupported,
+    isOcrRunning,
     enterFullscreen,
     exitFullscreen,
     handlePrevSpread,
     handleNextSpread,
+    handleToggleBookmark,
+    handleSpeechTogglePlay,
   ])
 
   const openFile = useCallback(
     async (file) => {
       if (!file) {
         return
+      }
+
+      // Flush any pending save for the previous document before replacing state.
+      if (docStateSaveTimerRef.current !== null) {
+        window.clearTimeout(docStateSaveTimerRef.current)
+        docStateSaveTimerRef.current = null
+      }
+      const pending = latestDocStateRef.current
+      if (pending?.docKey && docStateHydratedRef.current === pending.docKey) {
+        saveDocState(pending.docKey, pending.state)
       }
 
       stopSpeech({ clearNotice: true })
@@ -1160,16 +2010,58 @@ function App() {
         const previousDocument = pdfDocumentRef.current
         pdfDocumentRef.current = loaded.pdfDocument
 
+        const nextDocKey = getDocumentKey(loaded.pdfDocument, {
+          name: file.name,
+          size: file.size || loaded.bytes.byteLength,
+        })
+        const savedState = loadDocState(nextDocKey, loaded.numPages)
+        const savedBookmarks = loadBookmarks(nextDocKey, loaded.numPages)
+
+        const restoredPage = savedState ? savedState.page : 1
+        const restoredViewMode = savedState ? savedState.viewMode : viewMode
+        const restoredFitMode = savedState ? savedState.fitMode : 'fit-page'
+        const restoredOcrMode = savedState
+          ? savedState.ocrMode
+          : loadDefaultOcrMode()
+        const restoredOcrLang = savedState
+          ? savedState.ocrLang
+          : loadDefaultOcrLang()
+        const restoredMarginCrop = savedState ? savedState.marginCrop : 'off'
+
+        docStateHydratedRef.current = nextDocKey
+        latestDocStateRef.current = {
+          docKey: nextDocKey,
+          state: {
+            page: restoredPage,
+            viewMode: restoredViewMode,
+            fitMode: restoredFitMode,
+            ocrMode: restoredOcrMode,
+            ocrLang: restoredOcrLang,
+            marginCrop: restoredMarginCrop,
+          },
+        }
+
         // Keep raw PDF bytes in state so later organize/annotate tools can modify them cleanly.
         setPdfBytes(loaded.bytes)
         setPdfDocument(loaded.pdfDocument)
+        setDocKey(nextDocKey)
         setFileName(file.name)
         setFileFingerprint(
           `${file.name}:${loaded.bytes.byteLength}:${loaded.numPages}`,
         )
         setNumPages(loaded.numPages)
-        setCurrentPage(1)
-        setFitMode('fit-page')
+        setCurrentPage(restoredPage)
+        setViewMode(restoredViewMode)
+        setFitMode(restoredFitMode)
+        setOcrMode(restoredOcrMode)
+        setOcrLang(restoredOcrLang)
+        setMarginCrop(restoredMarginCrop)
+        setBookmarks(savedBookmarks)
+        setResumeBanner(
+          savedState && restoredPage > 1 ? { page: restoredPage } : null,
+        )
+        setActivePageSampleText('')
+        setSpeechPreviewChunks([])
         setSearchQuery('')
         setPagesText([])
         setHasExtractedText(false)
@@ -1189,7 +2081,7 @@ function App() {
         }
       }
     },
-    [stopSpeech],
+    [stopSpeech, viewMode],
   )
 
   const { matches, pageMatchCounts } = useMemo(
@@ -1291,8 +2183,10 @@ function App() {
             viewMode={viewMode}
             showCoverPage={showCoverPage}
             fitMode={fitMode}
+            marginCrop={marginCrop}
             scale={scale}
             sidebarOpen={sidebarOpen}
+            isCurrentPageBookmarked={isCurrentPageBookmarked}
             searchQuery={searchQuery}
             matchCount={matches.length}
             activeMatchIndex={activeMatchIndex}
@@ -1307,8 +2201,10 @@ function App() {
             speechPanelOpen={speechPanelOpen}
             speechStatus={speechStatus}
             speechVoices={speechVoices}
+            localTtsStatus={localTtsStatus}
             selectedVoiceUri={selectedVoiceUri}
             speechRate={speechRate}
+            activeAudioBucket={activeAudioBucket}
             autoTurnPage={autoTurnPage}
             speechPage={speechPage}
             speechChunkIndex={speechChunkIndex}
@@ -1316,6 +2212,11 @@ function App() {
             speechNotice={speechNotice}
             ocrLang={ocrLang}
             ocrMode={ocrMode}
+            proofreadStatus={proofreadStatus}
+            aiFixEnabled={aiFixEnabled}
+            isProofreading={isProofreading}
+            speechPreviewAiStatus={speechPreviewAiStatus}
+            speechPreviewAiError={speechPreviewAiError}
             isOcrRunning={isOcrRunning}
             ocrProgress={ocrProgress}
             copiedSuccess={copiedSuccess}
@@ -1328,6 +2229,7 @@ function App() {
             onPageChange={handlePageChange}
             onPrevSpread={handlePrevSpread}
             onNextSpread={handleNextSpread}
+            onToggleBookmark={handleToggleBookmark}
             onViewModeChange={(nextMode) => {
               stopSpeech({ clearNotice: true })
               setViewMode(nextMode)
@@ -1340,6 +2242,7 @@ function App() {
             onZoomOut={handleZoomOut}
             onFitPage={handleFitPage}
             onFitWidth={handleFitWidth}
+            onChangeMarginCrop={setMarginCrop}
             onSearchChange={handleSearchChange}
             onPrevMatch={handlePrevMatch}
             onNextMatch={handleNextMatch}
@@ -1350,6 +2253,7 @@ function App() {
             onChangeSpeechRate={handleSpeechRateChange}
             onChangeOcrLang={handleOcrLangChange}
             onChangeOcrMode={handleOcrModeChange}
+            onToggleAiFix={handleToggleAiFix}
             onToggleAutoTurn={() => setAutoTurnPage((prev) => !prev)}
             onCopyPageText={handleCopyPageText}
             onToggleSpeechPreview={handleToggleSpeechPreview}
@@ -1365,11 +2269,17 @@ function App() {
           {!isFullscreen && (
             <ThumbnailSidebar
               isOpen={sidebarOpen}
+              activeTab={sidebarTab}
+              onTabChange={setSidebarTab}
               pdfDocument={pdfDocument}
               numPages={numPages}
               currentPage={currentPage}
               spread={spread}
+              bookmarks={bookmarks}
               onSelectPage={handlePageChange}
+              onToggleBookmark={handleToggleBookmark}
+              onUpdateBookmarkLabel={handleUpdateBookmarkLabel}
+              onDeleteBookmark={handleDeleteBookmark}
             />
           )}
 
@@ -1380,10 +2290,12 @@ function App() {
             viewMode={viewMode}
             showCoverPage={showCoverPage}
             fitMode={fitMode}
+            marginCrop={marginCrop}
             scale={scale}
             isFullscreen={isFullscreen}
             fullscreenSession={fullscreenSession}
             pageMatchCounts={pageMatchCounts}
+            resumeBanner={resumeBanner}
             speechSupported={speechSupported}
             speechStatus={speechStatus}
             speechPage={speechPage}
@@ -1401,8 +2313,11 @@ function App() {
             onNextSpread={handleNextSpread}
             onFitPage={handleFitPage}
             onFitWidth={handleFitWidth}
+            onCycleMarginCrop={handleCycleMarginCrop}
             onZoomIn={handleZoomIn}
             onZoomOut={handleZoomOut}
+            onGoToFirstPage={() => handlePageChange(1)}
+            onDismissResumeBanner={() => setResumeBanner(null)}
             onSpeechTogglePlay={handleSpeechTogglePlay}
             onSpeechStop={() => stopSpeech({ clearNotice: true })}
             onExitFullscreen={exitFullscreen}

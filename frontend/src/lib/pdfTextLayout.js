@@ -1,3 +1,9 @@
+import {
+  isDecorativeArtifactLine,
+  shouldDropMarginCandidate,
+} from './headerFooterFilter.js'
+import { isPageNumberLine } from './speechText.js'
+
 const C1_AND_PUA_REGEX = /[\u0080-\u009F\uE000-\uF8FF]/g
 const TAMIL_CHAR_REGEX = /[\u0B80-\u0BFF]/
 
@@ -219,9 +225,10 @@ function shouldInsertSpaceAfterAI(cap, targetLine, bodyFontH) {
  * and paragraph boundaries from pdf.js textContent items.
  *
  * @param {Array<{ str?: string, transform?: number[], width?: number, height?: number, hasEOL?: boolean }>} items
+ * @param {{ viewportHeight?: number, docKey?: string, pageNumber?: number, docTitle?: string }} [options]
  * @returns {string}
  */
-export function reconstructPageTextFromItems(items) {
+export function reconstructPageTextFromItems(items, options = {}) {
   if (!Array.isArray(items) || items.length === 0) {
     return ''
   }
@@ -406,14 +413,84 @@ export function reconstructPageTextFromItems(items) {
 
   lines.sort((a, b) => b.baselineY - a.baselineY || a.minX - b.minX)
 
+  const viewportHeight = Number(options?.viewportHeight)
+  let filteredLines = lines
+  if (Number.isFinite(viewportHeight) && viewportHeight > 0 && lines.length > 0) {
+    // PDF coordinates originate at the bottom-left (top edge = viewportHeight).
+    const topBandY = viewportHeight * 0.92
+    const bottomBandY = viewportHeight * 0.08
+    const topPageNumBandY = viewportHeight * 0.86
+    const bottomPageNumBandY = viewportHeight * 0.16
+    const minMarginGap = Math.max(bodyFontH * 0.6, viewportHeight * 0.015)
+
+    const bodyLines = lines.filter((line) => {
+      const lineTopY = line.baselineY + line.fontH
+      return line.baselineY <= topBandY && lineTopY >= bottomBandY
+    })
+    const bodyTopY =
+      bodyLines.length > 0
+        ? Math.max(...bodyLines.map((line) => line.baselineY + line.fontH))
+        : null
+    const bodyBottomY =
+      bodyLines.length > 0
+        ? Math.min(...bodyLines.map((line) => line.baselineY))
+        : null
+
+    filteredLines = lines.filter((line) => {
+      const lineTopY = line.baselineY + line.fontH
+      const isPageNumOrArtifact =
+        isPageNumberLine(line.text) || isDecorativeArtifactLine(line.text)
+
+      if (
+        isPageNumOrArtifact &&
+        (line.baselineY > topPageNumBandY || lineTopY < bottomPageNumBandY)
+      ) {
+        return false
+      }
+
+      if (line.baselineY > topBandY) {
+        const hasGap =
+          bodyTopY === null || line.baselineY - bodyTopY >= minMarginGap
+        if (
+          hasGap &&
+          shouldDropMarginCandidate({
+            text: line.text,
+            position: 'top',
+            docKey: options?.docKey || '',
+            pageNumber: Number(options?.pageNumber) || 0,
+            docTitle: options?.docTitle || '',
+          })
+        ) {
+          return false
+        }
+      } else if (lineTopY < bottomBandY) {
+        const hasGap =
+          bodyBottomY === null || bodyBottomY - lineTopY >= minMarginGap
+        if (
+          hasGap &&
+          shouldDropMarginCandidate({
+            text: line.text,
+            position: 'bottom',
+            docKey: options?.docKey || '',
+            pageNumber: Number(options?.pageNumber) || 0,
+            docTitle: options?.docTitle || '',
+          })
+        ) {
+          return false
+        }
+      }
+      return true
+    })
+  }
+
   const outputParts = []
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]
+  for (let index = 0; index < filteredLines.length; index += 1) {
+    const line = filteredLines[index]
     if (!line.text) {
       continue
     }
     if (outputParts.length > 0) {
-      const prevLine = lines[index - 1]
+      const prevLine = filteredLines[index - 1]
       const verticalGap = prevLine.baselineY - line.baselineY
       const refFontH = Math.max(
         bodyFontH,

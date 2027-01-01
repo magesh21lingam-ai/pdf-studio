@@ -1,3 +1,11 @@
+import {
+  isDecorativeArtifactLine,
+  isFallbackHeaderFooterLine,
+  isPageNumberLine,
+} from './headerFooterFilter.js'
+
+export { isPageNumberLine } from './headerFooterFilter.js'
+
 /**
  * User-customizable spoken word replacements applied before sentence splitting.
  * Add book-specific abbreviations or pronunciations here without altering
@@ -11,7 +19,6 @@ export const CUSTOM_SPOKEN_REPLACEMENTS = {
 
 const C1_AND_PUA_REGEX = /[\u0080-\u009F\uE000-\uF8FF]/g
 const INVISIBLE_MARKS_REGEX = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g
-const TAMIL_ZERO_WIDTH_REGEX = /(?:\u200B|\u200C|\u200D|\uFEFF)/g
 const SOFT_HYPHEN_REGEX = /\u00AD/g
 const TAMIL_CHAR_REGEX = /[\u0B80-\u0BFF]/
 const DOT_PLACEHOLDER = '\uE000'
@@ -71,10 +78,129 @@ export function detectGarbledText(text) {
   return { isGarbled: false, reason: null }
 }
 
+export const SPEECH_PAUSE_MS = {
+  heading: 650,
+  paragraph: 320,
+  sentence: 80,
+}
+
+const EXPLICIT_HEADING_REGEX =
+  /^(?:அத்தியாயம்|பாகம்|பகுதி|முன்னுரை|நூன்முகம்|மொழிப்பெயர்ப்பாசிரியரின்\s+உரை|பிற்சேர்க்கை|chapter|part|prologue|epilogue|preface|introduction)(?=$|[\s,\-–—:.])/i
+const SECTION_SUB_NUMBER_REGEX =
+  /^(?:\d{1,3}|(?=[IVXLCDM]+$)M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))\.?$/i
+const HEADING_QUOTE_REGEX = /["'“”‘’]/
+const HEADING_TRAILING_NON_TITLE_REGEX = /[.?!,;…:]$/
+const HEADING_TRAILING_CONJUNCTION_REGEX =
+  /(?:^|\s)(?:and|or|but|the|a|an|of|to|in|for|with|on|at|from|by|as|is|was|are|were|that|which|who|மற்றும்|அல்லது|ஆனால்|என்று|என்ற|அது|இது|ஒரு|இந்த|அந்த|என)$/i
+const CHAPTER_NUMBER_EXTRACT_REGEX =
+  /^(?:அத்தியாயம்|பாகம்|பகுதி|chapter|part)[\s,\-–—:]*(\d{1,3}|[IVXLCDM]{1,6})\.?$/i
+
+/**
+ * Identify standalone heading/title lines (chapter markers, short non-dialogue titles
+ * followed by a break or another heading, and standalone section sub-numbers).
+ *
+ * @param {string} line
+ * @param {{ followedByBreakOrHeading?: boolean }} [options]
+ * @returns {boolean}
+ */
+export function isHeadingLine(line, { followedByBreakOrHeading = false } = {}) {
+  const trimmed = typeof line === 'string' ? line.trim() : ''
+  if (!trimmed) {
+    return false
+  }
+
+  // (a) Explicit chapter/section markers.
+  if (EXPLICIT_HEADING_REGEX.test(trimmed)) {
+    return true
+  }
+
+  // (c) Standalone section sub-numbers (exclude lone "I"/"i" to avoid false hits on drop-cap pronoun).
+  if (
+    SECTION_SUB_NUMBER_REGEX.test(trimmed) &&
+    trimmed.replace(/\.$/, '').toLowerCase() !== 'i'
+  ) {
+    return true
+  }
+
+  // (b) Short standalone title lines followed by a blank line or another heading.
+  if (followedByBreakOrHeading) {
+    if (trimmed.length <= 1 || trimmed.length > 65) {
+      return false
+    }
+    const words = trimmed.split(/\s+/).filter(Boolean)
+    if (words.length === 0 || words.length > 8) {
+      return false
+    }
+    if (HEADING_QUOTE_REGEX.test(trimmed)) {
+      return false
+    }
+    if (HEADING_TRAILING_NON_TITLE_REGEX.test(trimmed)) {
+      return false
+    }
+    if (HEADING_TRAILING_CONJUNCTION_REGEX.test(trimmed)) {
+      return false
+    }
+    return true
+  }
+
+  return false
+}
+
+function ensureHeadingTerminalPunctuation(text) {
+  const trimmed = typeof text === 'string' ? text.trim() : ''
+  if (!trimmed) {
+    return ''
+  }
+  if (/[.!?…]$/.test(trimmed)) {
+    return trimmed
+  }
+  return `${trimmed}.`
+}
+
+function promoteAdjacentHeadingLines(lines) {
+  const result = []
+  let prevWasExplicitHeading = false
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
+    const trimmed = line.trim()
+    if (!trimmed) {
+      result.push('')
+      prevWasExplicitHeading = false
+      continue
+    }
+
+    const isExplicit = EXPLICIT_HEADING_REGEX.test(trimmed)
+    const isSubNum =
+      SECTION_SUB_NUMBER_REGEX.test(trimmed) &&
+      trimmed.replace(/\.$/, '').toLowerCase() !== 'i'
+    const isTitleAfterExplicit =
+      prevWasExplicitHeading &&
+      isHeadingLine(trimmed, { followedByBreakOrHeading: true })
+
+    if (isExplicit || isSubNum || isTitleAfterExplicit) {
+      if (result.length > 0 && result[result.length - 1] !== '') {
+        result.push('')
+      }
+      result.push(trimmed)
+      if (i + 1 < lines.length && lines[i + 1].trim() !== '') {
+        result.push('')
+      }
+      prevWasExplicitHeading = isExplicit
+    } else {
+      result.push(trimmed)
+      prevWasExplicitHeading = false
+    }
+  }
+
+  return result
+}
+
 const STANDALONE_PAGE_LINE_REGEX =
   /^[\s*\u2022\u00B7\-—–~✦✧★☆§¶|]*\d{1,4}[\s*\u2022\u00B7\-—–~✦✧★☆§¶|]*$/
 const PAGE_X_OF_Y_LINE_REGEX = /^Page\s+\d+\s*(?:of\s+\d+)?$/i
-const PURE_ORNAMENT_LINE_REGEX = /^[\s*\u2022\u00B7\-—–~✦✧★☆§¶|=_.]+$/
+const PURE_ORNAMENT_LINE_REGEX =
+  /^[\s*\u2022\u00B7\-—–~✦✧★☆§¶|=_.`'"“”‘’]+$/
 
 const GLUED_HEADING_REGEX =
   /^(CHAPTER|PART|BOOK|SECTION|ACT|VOLUME)(ONE|TWO|THREE|FOUR|FIVE|SIX|SEVEN|EIGHT|NINE|TEN|ELEVEN|TWELVE|THIRTEEN|FOURTEEN|FIFTEEN|SIXTEEN|SEVENTEEN|EIGHTEEN|NINETEEN|TWENTY|[IVXLCDM]+|\d+)$/
@@ -417,18 +543,50 @@ function healDetachedTamilMarks(text) {
 }
 
 function stripTopBottomPageLabels(lines) {
-  let start = 0
-  let end = lines.length - 1
-  const pageLabelRegex = /^\s*Pages?\s*$/i
+  const nonEmptyIndices = []
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].trim()) {
+      nonEmptyIndices.push(i)
+    }
+  }
+  if (nonEmptyIndices.length === 0) {
+    return []
+  }
 
-  while (start <= end && (!lines[start].trim() || pageLabelRegex.test(lines[start]))) {
+  // Strip any pure/decorated page-number or decorative-only artifact line
+  // appearing in the first 2 or last 2 non-empty lines of the page.
+  const dropIndices = new Set()
+  const edgeCandidates = [
+    ...nonEmptyIndices.slice(0, 2),
+    ...nonEmptyIndices.slice(-2),
+  ]
+  for (const idx of edgeCandidates) {
+    if (
+      isPageNumberLine(lines[idx]) ||
+      isDecorativeArtifactLine(lines[idx])
+    ) {
+      dropIndices.add(idx)
+    }
+  }
+
+  const keptLines = lines.filter((_line, idx) => !dropIndices.has(idx))
+  let start = 0
+  let end = keptLines.length - 1
+
+  while (
+    start <= end &&
+    (!keptLines[start].trim() || isFallbackHeaderFooterLine(keptLines[start]))
+  ) {
     start += 1
   }
-  while (end >= start && (!lines[end].trim() || pageLabelRegex.test(lines[end]))) {
+  while (
+    end >= start &&
+    (!keptLines[end].trim() || isFallbackHeaderFooterLine(keptLines[end]))
+  ) {
     end -= 1
   }
 
-  return lines.slice(start, end + 1)
+  return keptLines.slice(start, end + 1)
 }
 
 /**
@@ -448,7 +606,7 @@ export function cleanTamilText(text) {
 
   let cleaned = text
     .replace(C1_AND_PUA_REGEX, ' ')
-    .replace(TAMIL_ZERO_WIDTH_REGEX, '')
+    .replace(INVISIBLE_MARKS_REGEX, '')
     .normalize('NFC')
     .replace(/\r\n?/g, '\n')
 
@@ -573,11 +731,20 @@ function stripTamilAsciiNoise(line, forceTamMode = false) {
 
   return line.replace(
     /(^|[ \t\u00A0]|(?<=[\u0B80-\u0BFF.,?!;:]))([A-Za-z]{1,2})([,;:]?)(?=$|[ \t\u00A0]|[\u0B80-\u0BFF.,?!;:])/g,
-    (match, leading, token, _trailingPunct) => {
+    (match, leading, token, _trailingPunct, offset, fullLine) => {
       if (PRESERVE_ACRONYMS.has(token)) {
         return match
       }
       if (/[0-9]$/.test(leading)) {
+        return match
+      }
+      const before = fullLine.slice(0, offset + leading.length)
+      const after = fullLine.slice(offset + match.length)
+      // Never strip valid short English words (e.g., "I", "a", "to") adjacent to another ASCII word.
+      if (/[A-Za-z]['"“”‘’.,?!;:]*[ \t\u00A0]+$/.test(before)) {
+        return match
+      }
+      if (/^[ \t\u00A0]*['"“”‘’]*[A-Za-z]/.test(after)) {
         return match
       }
       return leading
@@ -638,7 +805,10 @@ export function normalizeForSpeech(rawText, options = {}) {
     )
     processedLines.push(cleanedLine.replace(/[ \t\u00A0]+/g, ' ').trim())
   }
-  text = processedLines.join('\n')
+  // Separate explicit chapter/section headings and adjacent title lines with blank lines
+  // so single-newline wraps never merge headings into run-on body sentences.
+  const promotedLines = promoteAdjacentHeadingLines(processedLines)
+  text = promotedLines.join('\n')
 
   if (!text.trim()) {
     return ''
@@ -776,7 +946,7 @@ export function normalizeForSpeech(rawText, options = {}) {
     return spoken
   })
 
-  return expandedParagraphs.join('\n\n')
+  return expandedParagraphs.filter(Boolean).join('\n\n')
 }
 
 function protectDots(paragraph) {
@@ -858,14 +1028,15 @@ function splitLongSentence(sentence, maxLength) {
 }
 
 /**
- * Normalize text for speech and split into sentence-aware chunks capped at maxChars.
+ * Normalize text for speech and split into structured chunks with heading/paragraph/sentence
+ * classification and silence pause metadata (`pauseAfterMs`).
  *
  * @param {string} text
- * @param {number} [maxChars=200]
+ * @param {number} [maxChars]
  * @param {{ ocrLang?: string }} [options]
- * @returns {string[]}
+ * @returns {Array<{ text: string, kind: 'heading' | 'paragraph' | 'sentence', pauseAfterMs: number }>}
  */
-export function splitIntoSpeechChunks(text, maxChars, options) {
+export function splitIntoSpeechChunkItems(text, maxChars, options) {
   const normalized = normalizeForSpeech(text, options)
   if (!normalized) {
     return []
@@ -878,10 +1049,47 @@ export function splitIntoSpeechChunks(text, maxChars, options) {
       ? 280
       : 200
 
-  const paragraphs = normalized.split(/\n{2,}/)
-  const chunks = []
+  const paragraphs = normalized
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean)
 
-  for (const paragraph of paragraphs) {
+  const items = []
+  let lastHeadingChapterNum = null
+
+  for (let pIndex = 0; pIndex < paragraphs.length; pIndex += 1) {
+    const paragraph = paragraphs[pIndex]
+    const hasFollowingBreak = pIndex < paragraphs.length - 1
+    const isSingleLinePara = !paragraph.includes('\n')
+
+    if (isSingleLinePara) {
+      // Omit redundant bare section number immediately repeating the chapter number (e.g., "1" right after "அத்தியாயம் 1").
+      const bareNumMatch = /^(\d{1,3}|[IVXLCDM]{1,6})\.?$/i.exec(paragraph)
+      if (
+        bareNumMatch &&
+        lastHeadingChapterNum &&
+        bareNumMatch[1].toLowerCase() === lastHeadingChapterNum.toLowerCase()
+      ) {
+        continue
+      }
+
+      if (
+        isHeadingLine(paragraph, {
+          followedByBreakOrHeading: hasFollowingBreak,
+        })
+      ) {
+        const chapterMatch = CHAPTER_NUMBER_EXTRACT_REGEX.exec(paragraph)
+        lastHeadingChapterNum = chapterMatch ? chapterMatch[1] : null
+        items.push({
+          text: ensureHeadingTerminalPunctuation(paragraph),
+          kind: 'heading',
+          pauseAfterMs: SPEECH_PAUSE_MS.heading,
+        })
+        continue
+      }
+    }
+
+    lastHeadingChapterNum = null
     const protectedParagraph = protectDots(paragraph)
     const rawSentences = protectedParagraph.split(/(?<=[.!?।]+)(?=\s|$)/)
 
@@ -894,6 +1102,7 @@ export function splitIntoSpeechChunks(text, maxChars, options) {
       atomicSegments.push(...splitLongSentence(restored, effectiveMaxChars))
     }
 
+    const paragraphChunks = []
     let buffer = ''
     for (const segment of atomicSegments) {
       const candidate = buffer ? `${buffer} ${segment}` : segment
@@ -901,16 +1110,53 @@ export function splitIntoSpeechChunks(text, maxChars, options) {
         buffer = candidate
       } else {
         if (buffer) {
-          chunks.push(buffer)
+          paragraphChunks.push(buffer)
         }
         buffer = segment
       }
     }
 
     if (buffer) {
-      chunks.push(buffer)
+      paragraphChunks.push(buffer)
+    }
+
+    // Merge tiny mid-paragraph trailing fragments (< 35 chars) into the previous chunk
+    // when combined length stays <= 220 chars, preventing short bursts from spiking in TTS.
+    if (paragraphChunks.length >= 2) {
+      const trailing = paragraphChunks[paragraphChunks.length - 1]
+      const previous = paragraphChunks[paragraphChunks.length - 2]
+      const merged = `${previous} ${trailing}`
+      if (trailing.length < 35 && merged.length <= 220) {
+        paragraphChunks[paragraphChunks.length - 2] = merged
+        paragraphChunks.pop()
+      }
+    }
+
+    for (let cIndex = 0; cIndex < paragraphChunks.length; cIndex += 1) {
+      const isLastInParagraph = cIndex === paragraphChunks.length - 1
+      items.push({
+        text: paragraphChunks[cIndex],
+        kind: isLastInParagraph ? 'paragraph' : 'sentence',
+        pauseAfterMs: isLastInParagraph
+          ? SPEECH_PAUSE_MS.paragraph
+          : SPEECH_PAUSE_MS.sentence,
+      })
     }
   }
 
-  return chunks
+  return items
+}
+
+/**
+ * Normalize text for speech and split into sentence-aware string chunks capped at maxChars.
+ *
+ * @param {string} text
+ * @param {number} [maxChars=200]
+ * @param {{ ocrLang?: string }} [options]
+ * @returns {string[]}
+ */
+export function splitIntoSpeechChunks(text, maxChars, options) {
+  return splitIntoSpeechChunkItems(text, maxChars, options).map(
+    (item) => item.text,
+  )
 }

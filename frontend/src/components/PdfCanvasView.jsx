@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronLeft,
   ChevronRight,
+  Crop,
   FileText,
   FolderOpen,
   Maximize,
@@ -11,6 +12,7 @@ import {
   Play,
   Square,
   Upload,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
@@ -19,6 +21,7 @@ import {
   getVisibleSpread,
   renderPageToCanvas,
 } from '../lib/pdfViewer'
+import { getMarginCropInsets } from '../lib/readerStorage'
 
 const NORMAL_PADDING_PX = 16 // p-2 (8px * 2)
 const FULLSCREEN_PADDING_PX = 8 // p-1 (4px * 2)
@@ -45,6 +48,8 @@ function PageCanvasSlot({
   pdfDocument,
   pageNumber,
   scale,
+  baseSize,
+  cropInsets,
   position,
   onError,
 }) {
@@ -90,9 +95,31 @@ function PageCanvasSlot({
         ? 'relative overflow-hidden rounded-r-sm bg-white shadow-[2px_0_6px_rgba(15,23,42,0.12)] dark:shadow-[2px_0_8px_rgba(0,0,0,0.45)]'
         : 'relative overflow-hidden rounded-md border border-slate-300 bg-white shadow-md dark:border-slate-700'
 
+  const hasCrop =
+    Boolean(baseSize) && (cropInsets.h > 0 || cropInsets.v > 0)
+  const fullW = hasCrop ? Math.floor(baseSize.width * scale) : 0
+  const fullH = hasCrop ? Math.floor(baseSize.height * scale) : 0
+  const visibleW = hasCrop
+    ? Math.max(1, Math.floor(fullW * (1 - 2 * cropInsets.h)))
+    : undefined
+  const visibleH = hasCrop
+    ? Math.max(1, Math.floor(fullH * (1 - 2 * cropInsets.v)))
+    : undefined
+
+  const outerStyle = hasCrop ? { width: visibleW, height: visibleH } : undefined
+  const innerStyle = hasCrop
+    ? {
+        position: 'relative',
+        left: -Math.floor(fullW * cropInsets.h),
+        top: -Math.floor(fullH * cropInsets.v),
+      }
+    : undefined
+
   return (
-    <div className={frameClass}>
-      <canvas ref={canvasRef} className="block bg-white" />
+    <div className={frameClass} style={outerStyle}>
+      <div style={innerStyle}>
+        <canvas ref={canvasRef} className="block bg-white" />
+      </div>
       {position === 'left' && (
         <div
           aria-hidden="true"
@@ -116,10 +143,12 @@ function PdfCanvasView({
   viewMode,
   showCoverPage,
   fitMode,
+  marginCrop,
   scale,
   isFullscreen,
   fullscreenSession,
   pageMatchCounts,
+  resumeBanner,
   speechSupported,
   speechStatus,
   speechPage,
@@ -137,8 +166,11 @@ function PdfCanvasView({
   onNextSpread,
   onFitPage,
   onFitWidth,
+  onCycleMarginCrop,
   onZoomIn,
   onZoomOut,
+  onGoToFirstPage,
+  onDismissResumeBanner,
   onSpeechTogglePlay,
   onSpeechStop,
   onExitFullscreen,
@@ -152,6 +184,7 @@ function PdfCanvasView({
     key: '',
     totalW: 0,
     maxH: 0,
+    pageSizes: {},
   })
   const [isDragging, setIsDragging] = useState(false)
   const [renderError, setRenderError] = useState('')
@@ -243,10 +276,15 @@ function PdfCanvasView({
           (maxHeight, item) => Math.max(maxHeight, item.height),
           0,
         )
+        const pageSizes = {}
+        for (let index = 0; index < spread.length; index += 1) {
+          pageSizes[spread[index]] = sizes[index]
+        }
         setSpreadMetrics({
           key: spreadKey,
           totalW,
           maxH,
+          pageSizes,
         })
       })
       .catch((error) => {
@@ -268,6 +306,10 @@ function PdfCanvasView({
     containerSize.width > 0 &&
     containerSize.height > 0
 
+  const cropInsets = getMarginCropInsets(marginCrop)
+  const cropVisibleW = 1 - 2 * cropInsets.h
+  const cropVisibleH = 1 - 2 * cropInsets.v
+
   let effectiveScale = scale
   if (hasReadyMetrics && fitMode !== 'manual') {
     const outerPadding = isFullscreen ? FULLSCREEN_PADDING_PX : NORMAL_PADDING_PX
@@ -280,16 +322,15 @@ function PdfCanvasView({
       120,
       containerSize.height - outerPadding - FIT_ROUNDING_MARGIN,
     )
+    const croppedTotalW = spreadMetrics.totalW * cropVisibleW
+    const croppedMaxH = spreadMetrics.maxH * cropVisibleH
 
     if (fitMode === 'fit-page') {
       effectiveScale = clampFitScale(
-        Math.min(
-          availableW / spreadMetrics.totalW,
-          availableH / spreadMetrics.maxH,
-        ),
+        Math.min(availableW / croppedTotalW, availableH / croppedMaxH),
       )
     } else if (fitMode === 'fit-width') {
-      effectiveScale = clampFitScale(availableW / spreadMetrics.totalW)
+      effectiveScale = clampFitScale(availableW / croppedTotalW)
     }
   }
 
@@ -368,6 +409,37 @@ function PdfCanvasView({
           }`}
         >
           {spreadMatches} {spreadMatches === 1 ? 'match' : 'matches'} in view
+        </div>
+      )}
+
+      {pdfDocument && resumeBanner && (
+        <div
+          className={`fixed left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-indigo-300 bg-indigo-50/95 px-3 py-1 text-xs font-medium text-indigo-800 shadow-sm dark:border-indigo-700 dark:bg-indigo-950/95 dark:text-indigo-200 ${
+            isFullscreen
+              ? spreadMatches > 0
+                ? 'top-10'
+                : 'top-3'
+              : spreadMatches > 0
+                ? 'top-22'
+                : 'top-14'
+          }`}
+        >
+          <span>Resumed at p. {resumeBanner.page}</span>
+          <button
+            type="button"
+            onClick={onGoToFirstPage}
+            className="cursor-pointer rounded-full bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-indigo-500 dark:bg-indigo-500 dark:hover:bg-indigo-400"
+          >
+            Go to p. 1
+          </button>
+          <button
+            type="button"
+            onClick={onDismissResumeBanner}
+            aria-label="Dismiss resume notice"
+            className="cursor-pointer rounded-full p-0.5 text-indigo-600 transition hover:bg-indigo-200/70 dark:text-indigo-300 dark:hover:bg-indigo-900/70"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -452,6 +524,8 @@ function PdfCanvasView({
                 pdfDocument={pdfDocument}
                 pageNumber={spread[0]}
                 scale={effectiveScale}
+                baseSize={spreadMetrics.pageSizes[spread[0]]}
+                cropInsets={cropInsets}
                 position="left"
                 onError={setRenderError}
               />
@@ -463,6 +537,8 @@ function PdfCanvasView({
                 pdfDocument={pdfDocument}
                 pageNumber={spread[1]}
                 scale={effectiveScale}
+                baseSize={spreadMetrics.pageSizes[spread[1]]}
+                cropInsets={cropInsets}
                 position="right"
                 onError={setRenderError}
               />
@@ -472,6 +548,8 @@ function PdfCanvasView({
               pdfDocument={pdfDocument}
               pageNumber={spread[0]}
               scale={effectiveScale}
+              baseSize={spreadMetrics.pageSizes[spread[0]]}
+              cropInsets={cropInsets}
               position="single"
               onError={setRenderError}
             />
@@ -557,6 +635,22 @@ function PdfCanvasView({
             <span className="hidden sm:inline">Fit Width</span>
           </button>
 
+          <button
+            type="button"
+            disabled={!pdfDocument}
+            onClick={onCycleMarginCrop}
+            aria-pressed={marginCrop !== 'off'}
+            title="Cycle display-only margin crop (Off / Light / Medium)"
+            className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              marginCrop !== 'off'
+                ? 'bg-indigo-600 text-white dark:bg-indigo-500'
+                : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-700'
+            }`}
+          >
+            <Crop className="h-3.5 w-3.5" />
+            <span className="hidden md:inline">{cropInsets.label}</span>
+          </button>
+
           <div className="mx-0.5 h-4 w-px bg-slate-300/80 dark:bg-slate-700" />
 
           <button
@@ -622,11 +716,15 @@ function PdfCanvasView({
                 )}
                 {isOcrRunning ? (
                   <span className="tabular-nums text-[11px]">
-                    {ocrProgress.reason === 'broken-font'
-                      ? 'Broken font · '
-                      : ''}
-                    OCR p.{ocrProgress.page} ·{' '}
-                    {Math.round((ocrProgress.progress || 0) * 100)}%
+                    {ocrProgress.reason === 'vision'
+                      ? `AI Vision p.${ocrProgress.page}`
+                      : `${
+                          ocrProgress.reason === 'broken-font'
+                            ? 'Broken font · '
+                            : ''
+                        }OCR p.${ocrProgress.page} · ${Math.round(
+                          (ocrProgress.progress || 0) * 100,
+                        )}%`}
                   </span>
                 ) : (
                   speechStatus !== 'idle' && (
