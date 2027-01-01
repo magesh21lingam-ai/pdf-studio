@@ -215,7 +215,8 @@ function Toolbar({
       speechStatus !== 'idle' ||
       isOcrRunning ||
       Boolean(speechNotice))
-  const { tamilVoices, otherVoices } = partitionVoicesForSelector(speechVoices)
+  const { tamilVoices, englishVoices } =
+    partitionVoicesForSelector(speechVoices)
   const hasAiCapability = Boolean(
     proofreadStatus?.available || proofreadStatus?.visionAvailable,
   )
@@ -224,18 +225,17 @@ function Toolbar({
     localTtsStatus?.available && Array.isArray(localTtsStatus.voices)
       ? localTtsStatus.voices
       : []
-  const cloudNeuralVoices = backendVoices.filter(
-    (voice) =>
-      voice?.id?.startsWith('gemini-tts:') ||
-      (!voice?.id?.startsWith('indic-tiny:') &&
-        voice?.group === 'cloud_neural'),
-  )
-  const localNeuralVoices = backendVoices.filter(
-    (voice) =>
-      !voice?.id?.startsWith('gemini-tts:') &&
-      (voice?.id?.startsWith('indic-tiny:') ||
-        voice?.group === 'local_neural'),
-  )
+  const localNeuralVoices = backendVoices
+    .filter(
+      (voice) =>
+        voice?.id?.startsWith('indic-tiny:') ||
+        voice?.group === 'local_neural',
+    )
+    .sort((a, b) => {
+      if (a.id === 'indic-tiny:male') return -1
+      if (b.id === 'indic-tiny:male') return 1
+      return 0
+    })
 
   return (
     <header className="border-b border-slate-200 bg-white text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100">
@@ -691,9 +691,11 @@ function Toolbar({
                 onChange={(event) => onSelectVoice(event.target.value)}
                 className="max-w-48 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               >
-                <option value="">Auto (Tamil Natural / Local)</option>
+                {localNeuralVoices.length === 0 && (
+                  <option value="">Auto (Browser Fallback)</option>
+                )}
                 {localNeuralVoices.length > 0 && (
-                  <optgroup label="Local Neural (Offline)">
+                  <optgroup label="Local Neural · Default (Offline)">
                     {localNeuralVoices.map((voice) => (
                       <option key={voice.id} value={voice.id}>
                         {voice.label}
@@ -701,17 +703,8 @@ function Toolbar({
                     ))}
                   </optgroup>
                 )}
-                {cloudNeuralVoices.length > 0 && (
-                  <optgroup label="Google Gemini 3.8 (Online · Human-like)">
-                    {cloudNeuralVoices.map((voice) => (
-                      <option key={voice.id} value={voice.id}>
-                        {voice.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
                 {tamilVoices.length > 0 && (
-                  <optgroup label="Tamil Voices">
+                  <optgroup label="Tamil Voices (Browser)">
                     {tamilVoices.map((voice) => (
                       <option key={voice.voiceURI} value={voice.voiceURI}>
                         {formatVoiceLabel(voice)}
@@ -719,20 +712,17 @@ function Toolbar({
                     ))}
                   </optgroup>
                 )}
-                {tamilVoices.length > 0 ? (
-                  <optgroup label="Other Voices">
-                    {otherVoices.map((voice) => (
+                {englishVoices.length > 0 && (
+                  <optgroup label="English Voices">
+                    {englishVoices.map((voice) => (
                       <option key={voice.voiceURI} value={voice.voiceURI}>
                         {formatVoiceLabel(voice)}
                       </option>
                     ))}
                   </optgroup>
-                ) : (
-                  otherVoices.map((voice) => (
-                    <option key={voice.voiceURI} value={voice.voiceURI}>
-                      {formatVoiceLabel(voice)}
-                    </option>
-                  ))
+                )}
+                {localNeuralVoices.length > 0 && (
+                  <option value="">Auto (Browser Fallback)</option>
                 )}
               </select>
             </label>

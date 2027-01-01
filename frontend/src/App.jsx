@@ -13,16 +13,15 @@ import {
   visionOcrPdfPage,
 } from './lib/pdfOcr'
 import {
-  batchItemsForGeminiSpeech,
   chunkItemsForSpeech,
   chunkTextForSpeech,
   containsTamilText,
   createSpeechController,
   getAvailableVoices,
-  isBackendTtsVoiceId,
-  isGeminiTtsVoiceId,
   isLocalNeuralVoiceId,
   isSpeechSupported,
+  partitionVoicesForSelector,
+  resolveDefaultLocalTamilVoiceId,
   resolveVoiceForText,
   subscribeToVoicesChanged,
 } from './lib/pdfSpeech'
@@ -175,6 +174,7 @@ function App() {
   const [speechPanelOpen, setSpeechPanelOpen] = useState(false)
   const [speechStatus, setSpeechStatus] = useState('idle')
   const [audioPrefs, setAudioPrefs] = useState(() => loadAudioPrefs())
+  const [sessionVoiceByBucket, setSessionVoiceByBucket] = useState({})
   const [activePageSampleText, setActivePageSampleText] = useState('')
   const [ocrLang, setOcrLang] = useState(() => loadDefaultOcrLang())
   const [ocrMode, setOcrMode] = useState(() => loadDefaultOcrMode())
@@ -221,26 +221,82 @@ function App() {
   }
   const speechRate = activeBucketPrefs.uiRate
 
-  const matchedSavedVoice = useMemo(
+  const defaultLocalTamilVoiceId = useMemo(
     () =>
-      activeBucketPrefs.voiceName &&
-      !isBackendTtsVoiceId(activeBucketPrefs.voiceName)
-        ? speechVoices.find(
-            (voice) => voice.name === activeBucketPrefs.voiceName,
-          ) || null
-        : null,
-    [speechVoices, activeBucketPrefs.voiceName],
+      localTtsStatus.available
+        ? resolveDefaultLocalTamilVoiceId(localTtsStatus.voices)
+        : '',
+    [localTtsStatus],
   )
-  const selectedVoiceUri = useMemo(() => {
-    const saved = activeBucketPrefs.voiceName
-    if (isBackendTtsVoiceId(saved)) {
-      const available =
-        localTtsStatus.available &&
-        localTtsStatus.voices.some((voice) => voice.id === saved)
-      return available ? saved : ''
-    }
-    return matchedSavedVoice ? matchedSavedVoice.voiceURI : ''
-  }, [activeBucketPrefs.voiceName, localTtsStatus, matchedSavedVoice])
+
+  const resolveEffectiveVoiceUri = useCallback(
+    (bucket, targetOcrLang) => {
+      const effectiveBucket = targetOcrLang === 'eng' ? 'en' : bucket
+      const isEnglishMode =
+        targetOcrLang === 'eng' || effectiveBucket === 'en'
+
+      // 1. Honor explicit user selection made during this session (including Auto '').
+      if (Object.hasOwn(sessionVoiceByBucket, effectiveBucket)) {
+        const sessionUri = sessionVoiceByBucket[effectiveBucket]
+        if (!sessionUri) {
+          return ''
+        }
+        if (isLocalNeuralVoiceId(sessionUri)) {
+          const localAvailable =
+            localTtsStatus.available &&
+            localTtsStatus.voices.some((voice) => voice.id === sessionUri)
+          if (localAvailable) {
+            return sessionUri
+          }
+        } else if (
+          speechVoices.some((voice) => voice.voiceURI === sessionUri)
+        ) {
+          return sessionUri
+        }
+      }
+
+      // 2. Honor saved persistent preference if still supported (local Indic Tiny or ta*/en* browser voice).
+      const saved = audioPrefs[effectiveBucket]?.voiceName || ''
+      if (isLocalNeuralVoiceId(saved)) {
+        const localAvailable =
+          localTtsStatus.available &&
+          localTtsStatus.voices.some((voice) => voice.id === saved)
+        if (localAvailable) {
+          return saved
+        }
+      } else if (saved) {
+        const savedBrowser = speechVoices.find(
+          (voice) => voice.name === saved,
+        )
+        if (savedBrowser) {
+          return savedBrowser.voiceURI
+        }
+      }
+
+      // 3. Default to offline Indic Tiny Tamil for Tamil / Tamil+English,
+      //    or the first supported English voice (en-IN, en-US, en-GB prioritized) in English mode.
+      if (!isEnglishMode && defaultLocalTamilVoiceId) {
+        return defaultLocalTamilVoiceId
+      }
+      if (isEnglishMode) {
+        const { englishVoices } = partitionVoicesForSelector(speechVoices)
+        return englishVoices[0]?.voiceURI || ''
+      }
+      return ''
+    },
+    [
+      sessionVoiceByBucket,
+      localTtsStatus,
+      speechVoices,
+      audioPrefs,
+      defaultLocalTamilVoiceId,
+    ],
+  )
+
+  const selectedVoiceUri = useMemo(
+    () => resolveEffectiveVoiceUri(activeAudioBucket, ocrLang),
+    [resolveEffectiveVoiceUri, activeAudioBucket, ocrLang],
+  )
 
   const isCurrentPageBookmarked = useMemo(
     () => bookmarks.some((item) => item.page === currentPage),
@@ -1047,38 +1103,26 @@ function App() {
           text: rawText,
           ocrLang: ocrLangOverride,
         })
-        const bucketPrefs = audioPrefs[resolvedBucket] || {
+        const effectiveBucket =
+          ocrLangOverride === 'eng' ? 'en' : resolvedBucket
+        const bucketPrefs = audioPrefs[effectiveBucket] || {
           voiceName: '',
           uiRate: 1,
         }
         const effectiveRate =
           rateOverride !== undefined ? rateOverride : bucketPrefs.uiRate
-        let savedVoiceUri = ''
-        if (isBackendTtsVoiceId(bucketPrefs.voiceName)) {
-          const backendAvailable =
-            localTtsStatus.available &&
-            localTtsStatus.voices.some(
-              (item) => item.id === bucketPrefs.voiceName,
-            )
-          savedVoiceUri = backendAvailable ? bucketPrefs.voiceName : ''
-        } else if (bucketPrefs.voiceName) {
-          const savedVoiceMatch = speechVoices.find(
-            (item) => item.name === bucketPrefs.voiceName,
-          )
-          savedVoiceUri = savedVoiceMatch ? savedVoiceMatch.voiceURI : ''
-        }
+        const savedVoiceUri = resolveEffectiveVoiceUri(
+          resolvedBucket,
+          ocrLangOverride,
+        )
         const effectiveVoiceUri =
           voiceUriOverride !== undefined ? voiceUriOverride : savedVoiceUri
 
         const useLocalNeural = isLocalNeuralVoiceId(effectiveVoiceUri)
-        const useGeminiTts = isGeminiTtsVoiceId(effectiveVoiceUri)
-        const useBackendTts = useLocalNeural || useGeminiTts
         const speechOptions = { ocrLang: ocrLangOverride }
-        const chunks = useGeminiTts
-          ? batchItemsForGeminiSpeech(rawText, speechOptions)
-          : useLocalNeural
-            ? chunkItemsForSpeech(rawText, 220, speechOptions)
-            : chunkItemsForSpeech(rawText, undefined, speechOptions)
+        const chunks = useLocalNeural
+          ? chunkItemsForSpeech(rawText, 220, speechOptions)
+          : chunkItemsForSpeech(rawText, undefined, speechOptions)
 
         if (chunks.length === 0) {
           if (restPages.length > 0) {
@@ -1096,7 +1140,7 @@ function App() {
           return
         }
 
-        const { voice, isTamil, missingTamilVoice } = useBackendTts
+        const { voice, isTamil, missingTamilVoice } = useLocalNeural
           ? {
               voice: null,
               isTamil: containsTamilText(rawText),
@@ -1114,7 +1158,7 @@ function App() {
 
         // For local desktop Tamil browser voices, allow wider chunks so full clauses read smoothly.
         const finalChunks =
-          !useBackendTts && isTamil && voice?.localService
+          !useLocalNeural && isTamil && voice?.localService
             ? chunkItemsForSpeech(rawText, 300, speechOptions)
             : chunks
 
@@ -1140,7 +1184,7 @@ function App() {
           {
             rate: effectiveRate,
             voice,
-            voiceId: useBackendTts ? effectiveVoiceUri : undefined,
+            voiceId: useLocalNeural ? effectiveVoiceUri : undefined,
             fallbackBrowserVoice,
             lang: isTamil ? voice?.lang || 'ta-IN' : voice?.lang,
             startIndex: chunkOffset,
@@ -1238,8 +1282,8 @@ function App() {
     [
       speechSupported,
       speechVoices,
-      localTtsStatus,
       audioPrefs,
+      resolveEffectiveVoiceUri,
       ocrLang,
       ocrMode,
       aiFixEnabled,
@@ -1656,10 +1700,6 @@ function App() {
         (speechStatus === 'playing' || speechStatus === 'paused') &&
         activeSpeechChunksRef.current.length > 0
       ) {
-        // Update Gemini 3.8 playbackRate live without restarting or re-calling the API.
-        if (speechControllerRef.current?.setLiveRate?.(nextRate)) {
-          return
-        }
         const currentSpread = getVisibleSpread(
           activeSpeechPageRef.current,
           numPages,
@@ -1687,8 +1727,15 @@ function App() {
 
   const handleVoiceChange = useCallback(
     (nextVoiceUri) => {
+      const targetBucket = ocrLang === 'eng' ? 'en' : activeAudioBucket
+
+      setSessionVoiceByBucket((prev) => ({
+        ...prev,
+        [targetBucket]: nextVoiceUri,
+      }))
+
       let nextVoiceName = ''
-      if (isBackendTtsVoiceId(nextVoiceUri)) {
+      if (isLocalNeuralVoiceId(nextVoiceUri)) {
         nextVoiceName = nextVoiceUri
       } else if (nextVoiceUri) {
         const matched = speechVoices.find(
@@ -1696,10 +1743,11 @@ function App() {
         )
         nextVoiceName = matched ? matched.name : ''
       }
-      const nextPrefs = saveAudioPref(activeAudioBucket, {
+      const nextPrefs = saveAudioPref(targetBucket, {
         voiceName: nextVoiceName,
       })
       setAudioPrefs(nextPrefs)
+
       setSpeechNotice('')
       if (
         (speechStatus === 'playing' || speechStatus === 'paused') &&
@@ -1714,22 +1762,17 @@ function App() {
         const remainingInSpread = currentSpread.filter(
           (pageNum) => pageNum >= activeSpeechPageRef.current,
         )
-        const switchingBatchMode =
-          isGeminiTtsVoiceId(selectedVoiceUri) !==
-          isGeminiTtsVoiceId(nextVoiceUri)
         speakSpreadQueue(remainingInSpread, {
           voiceUriOverride: nextVoiceUri,
-          startChunkIndex: switchingBatchMode
-            ? 0
-            : activeSpeechChunkIndexRef.current,
+          startChunkIndex: activeSpeechChunkIndexRef.current,
         })
       }
     },
     [
+      ocrLang,
       speechVoices,
       activeAudioBucket,
       speechStatus,
-      selectedVoiceUri,
       numPages,
       viewMode,
       showCoverPage,

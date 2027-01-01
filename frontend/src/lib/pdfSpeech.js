@@ -1,17 +1,32 @@
 import {
   normalizeForSpeech,
-  SPEECH_PAUSE_MS,
   splitIntoSpeechChunkItems,
   splitIntoSpeechChunks,
 } from './speechText.js'
 
 const TAMIL_UNICODE_REGEX = /[\u0B80-\u0BFF]/
 export const INDIC_TINY_PREFIX = 'indic-tiny:'
-export const GEMINI_TTS_PREFIX = 'gemini-tts:'
-export const GEMINI_TTS_BATCH_MAX_CHARS = 560
-const GEMINI_PREFETCH_LEAD_SECONDS = 8
-const GEMINI_RATE_LIMIT_FALLBACK_MESSAGE =
-  'Gemini TTS free-tier rate limit reached. Wait a moment or switch to offline Indic Tiny Tamil.'
+export const DEFAULT_LOCAL_TAMIL_VOICE_ID = 'indic-tiny:male'
+
+/**
+ * Pick the default offline Indic Tiny Tamil voice ID when available
+ * (preferring 'indic-tiny:male', falling back to 'indic-tiny:female').
+ *
+ * @param {Array<{ id?: string }> | null | undefined} backendVoices
+ * @returns {string}
+ */
+export function resolveDefaultLocalTamilVoiceId(backendVoices) {
+  if (!Array.isArray(backendVoices) || backendVoices.length === 0) {
+    return ''
+  }
+  if (backendVoices.some((voice) => voice?.id === DEFAULT_LOCAL_TAMIL_VOICE_ID)) {
+    return DEFAULT_LOCAL_TAMIL_VOICE_ID
+  }
+  if (backendVoices.some((voice) => voice?.id === 'indic-tiny:female')) {
+    return 'indic-tiny:female'
+  }
+  return ''
+}
 
 /**
  * Extract spoken text from either a plain string chunk or a structured chunk item.
@@ -66,114 +81,6 @@ export function scalePauseMsForRate(pauseAfterMs, speed = 1.0) {
  */
 export function isLocalNeuralVoiceId(voiceId) {
   return typeof voiceId === 'string' && voiceId.startsWith(INDIC_TINY_PREFIX)
-}
-
-/**
- * Detect whether a voice identifier refers to a Google Gemini 3.8 cloud TTS voice.
- *
- * @param {string | null | undefined} voiceId
- * @returns {boolean}
- */
-export function isGeminiTtsVoiceId(voiceId) {
-  return typeof voiceId === 'string' && voiceId.startsWith(GEMINI_TTS_PREFIX)
-}
-
-/**
- * Detect whether a voice identifier is served by the backend /api/tts/speak endpoint.
- *
- * @param {string | null | undefined} voiceId
- * @returns {boolean}
- */
-export function isBackendTtsVoiceId(voiceId) {
-  return isLocalNeuralVoiceId(voiceId) || isGeminiTtsVoiceId(voiceId)
-}
-
-/**
- * Normalize text into structured Gemini TTS items, keeping heading chunks separate
- * (ending with terminal punctuation and 650 ms pause) while merging consecutive body
- * paragraphs into ~400-560 char batches (preserving '\n\n' breaks).
- *
- * @param {string} rawText
- * @param {{ ocrLang?: string }} [options]
- * @param {number} [maxBatchChars=GEMINI_TTS_BATCH_MAX_CHARS]
- * @returns {Array<{ text: string, kind: 'heading' | 'paragraph' | 'sentence', pauseAfterMs: number }>}
- */
-export function batchItemsForGeminiSpeech(
-  rawText,
-  options,
-  maxBatchChars = GEMINI_TTS_BATCH_MAX_CHARS,
-) {
-  const limit =
-    Number.isFinite(maxBatchChars) && maxBatchChars >= 100
-      ? Math.trunc(maxBatchChars)
-      : GEMINI_TTS_BATCH_MAX_CHARS
-
-  const items = splitIntoSpeechChunkItems(rawText, limit, options)
-  if (items.length === 0) {
-    return []
-  }
-
-  const batched = []
-  let bufferText = ''
-  let bufferPause = SPEECH_PAUSE_MS.paragraph
-  let bufferKind = 'paragraph'
-
-  const flushBuffer = () => {
-    if (bufferText) {
-      batched.push({
-        text: bufferText,
-        kind: bufferKind,
-        pauseAfterMs: bufferPause,
-      })
-      bufferText = ''
-      bufferPause = SPEECH_PAUSE_MS.paragraph
-      bufferKind = 'paragraph'
-    }
-  }
-
-  for (const item of items) {
-    if (item.kind === 'heading') {
-      // Never merge a heading chunk with a body paragraph chunk.
-      flushBuffer()
-      batched.push({ ...item })
-      continue
-    }
-
-    const separator = bufferKind === 'sentence' ? ' ' : '\n\n'
-    const candidate = bufferText ? `${bufferText}${separator}${item.text}` : item.text
-    if (candidate.length <= limit) {
-      bufferText = candidate
-      bufferKind = item.kind
-      bufferPause = item.pauseAfterMs
-    } else {
-      flushBuffer()
-      bufferText = item.text
-      bufferKind = item.kind
-      bufferPause = item.pauseAfterMs
-    }
-  }
-
-  flushBuffer()
-  return batched
-}
-
-/**
- * Normalize text and merge consecutive short paragraphs/dialogue lines into
- * ~400-560 char string batches (keeping headings separate with terminal '.').
- *
- * @param {string} rawText
- * @param {{ ocrLang?: string }} [options]
- * @param {number} [maxBatchChars=GEMINI_TTS_BATCH_MAX_CHARS]
- * @returns {string[]}
- */
-export function batchTextForGeminiSpeech(
-  rawText,
-  options,
-  maxBatchChars = GEMINI_TTS_BATCH_MAX_CHARS,
-) {
-  return batchItemsForGeminiSpeech(rawText, options, maxBatchChars).map(
-    (item) => item.text,
-  )
 }
 
 /**
@@ -257,8 +164,39 @@ export function sortVoicesLocalFirst(voices) {
   })
 }
 
+const SUPPORTED_BROWSER_VOICE_LANG_REGEX = /^(?:ta|en)(?:-|$)/i
+const ENGLISH_LANG_PRIORITY = ['en-in', 'en-us', 'en-gb']
+
 /**
- * Read currently available speech synthesis voices sorted local-first.
+ * Keep ONLY browser Web Speech voices whose lang matches Tamil (ta*) or English (en*).
+ *
+ * @param {SpeechSynthesisVoice[]} voices
+ * @returns {SpeechSynthesisVoice[]}
+ */
+export function filterSupportedBrowserVoices(voices) {
+  const list = Array.isArray(voices) ? voices : []
+  return list.filter((voice) =>
+    SUPPORTED_BROWSER_VOICE_LANG_REGEX.test(String(voice?.lang || '').trim()),
+  )
+}
+
+function getEnglishLangRank(lang) {
+  const normalized = String(lang || '').trim().toLowerCase()
+  const exactIdx = ENGLISH_LANG_PRIORITY.indexOf(normalized)
+  if (exactIdx !== -1) {
+    return exactIdx
+  }
+  for (let i = 0; i < ENGLISH_LANG_PRIORITY.length; i += 1) {
+    if (normalized.startsWith(`${ENGLISH_LANG_PRIORITY[i]}-`)) {
+      return i
+    }
+  }
+  return ENGLISH_LANG_PRIORITY.length
+}
+
+/**
+ * Read currently available supported (Tamil & English only) speech synthesis voices
+ * sorted local-first.
  *
  * @returns {SpeechSynthesisVoice[]}
  */
@@ -266,7 +204,9 @@ export function getAvailableVoices() {
   if (!isSpeechSupported()) {
     return []
   }
-  return sortVoicesLocalFirst(window.speechSynthesis.getVoices())
+  return sortVoicesLocalFirst(
+    filterSupportedBrowserVoices(window.speechSynthesis.getVoices()),
+  )
 }
 
 /**
@@ -325,16 +265,16 @@ export function formatVoiceLabel(voice) {
 }
 
 /**
- * Partition voices into Tamil voices (with Natural · Online ranked at the top)
- * and remaining voices (local-first).
+ * Filter browser voices strictly to Tamil (ta*) and English (en*), partitioning into
+ * Tamil voices (Natural · Online ranked first) and English voices (en-IN, en-US, en-GB first).
  *
  * @param {SpeechSynthesisVoice[]} voices
- * @returns {{ tamilVoices: SpeechSynthesisVoice[], otherVoices: SpeechSynthesisVoice[] }}
+ * @returns {{ tamilVoices: SpeechSynthesisVoice[], englishVoices: SpeechSynthesisVoice[], otherVoices: SpeechSynthesisVoice[] }}
  */
 export function partitionVoicesForSelector(voices) {
-  const list = Array.isArray(voices) ? voices : []
-  const tamilVoices = list
-    .filter((voice) => voice.lang?.toLowerCase().startsWith('ta'))
+  const supported = filterSupportedBrowserVoices(voices)
+  const tamilVoices = supported
+    .filter((voice) => /^ta(?:-|$)/i.test(String(voice?.lang || '').trim()))
     .sort((a, b) => {
       const aNat = isNaturalOnlineVoice(a)
       const bNat = isNaturalOnlineVoice(b)
@@ -347,15 +287,28 @@ export function partitionVoicesForSelector(voices) {
       return (a.name || '').localeCompare(b.name || '')
     })
 
-  const otherVoices = sortVoicesLocalFirst(
-    list.filter((voice) => !voice.lang?.toLowerCase().startsWith('ta')),
-  )
+  const englishVoices = supported
+    .filter((voice) => /^en(?:-|$)/i.test(String(voice?.lang || '').trim()))
+    .sort((a, b) => {
+      const rankDiff = getEnglishLangRank(a.lang) - getEnglishLangRank(b.lang)
+      if (rankDiff !== 0) {
+        return rankDiff
+      }
+      if (Boolean(a.localService) !== Boolean(b.localService)) {
+        return a.localService ? -1 : 1
+      }
+      const langDiff = (a.lang || '').localeCompare(b.lang || '')
+      if (langDiff !== 0) {
+        return langDiff
+      }
+      return (a.name || '').localeCompare(b.name || '')
+    })
 
-  return { tamilVoices, otherVoices }
+  return { tamilVoices, englishVoices, otherVoices: englishVoices }
 }
 
 /**
- * Resolve the best matching voice for the active text and user selection.
+ * Resolve the best matching supported (Tamil or English) voice for the active text and user selection.
  *
  * @param {SpeechSynthesisVoice[]} voices
  * @param {string} text
@@ -364,13 +317,13 @@ export function partitionVoicesForSelector(voices) {
  */
 export function resolveVoiceForText(voices, text, selectedVoiceUri = '') {
   const isTamil = containsTamilText(text)
-  const list = Array.isArray(voices) ? voices : []
+  const list = filterSupportedBrowserVoices(voices)
 
   if (isTamil) {
     const selected = selectedVoiceUri
       ? list.find((voice) => voice.voiceURI === selectedVoiceUri)
       : null
-    if (selected && selected.lang?.toLowerCase().startsWith('ta')) {
+    if (selected && /^ta(?:-|$)/i.test(String(selected.lang || '').trim())) {
       return { voice: selected, isTamil: true, missingTamilVoice: false }
     }
 
@@ -407,19 +360,9 @@ export function resolveVoiceForText(voices, text, selectedVoiceUri = '') {
     }
   }
 
-  const localEnglish = list.find(
-    (voice) =>
-      voice.localService && voice.lang?.toLowerCase().startsWith('en'),
-  )
-  const localDefault = list.find((voice) => voice.localService && voice.default)
-  const anyLocal = list.find((voice) => voice.localService)
-  const anyEnglish = list.find((voice) =>
-    voice.lang?.toLowerCase().startsWith('en'),
-  )
-
+  const { englishVoices } = partitionVoicesForSelector(list)
   return {
-    voice:
-      localEnglish || localDefault || anyLocal || anyEnglish || list[0] || null,
+    voice: englishVoices[0] || null,
     isTamil: false,
     missingTamilVoice: false,
   }
@@ -516,15 +459,15 @@ export function clampSpeechParams({ rate = 1, pitch = 1, volume = 1 } = {}) {
 }
 
 /**
- * Create a sequential playback controller supporting browser Web Speech API,
- * local offline Indic Tiny neural Tamil WAV synthesis, and online Gemini 3.8 TTS.
+ * Create a sequential playback controller supporting browser Web Speech API
+ * and local offline Indic Tiny neural Tamil WAV synthesis (with gapless prefetch).
  */
 export function createSpeechController() {
   let sessionId = 0
   let activeUtterance = null
   let activeAudio = null
   let activeAudioUrl = null
-  let activeBackendMode = 'browser' // 'browser' | 'neural' | 'gemini'
+  let activeBackendMode = 'browser' // 'browser' | 'neural'
   let activeOptions = null
   let activeCallbacks = null
   let activeChunkIsFallbackBrowser = false
@@ -572,15 +515,6 @@ export function createSpeechController() {
       pendingResumeAction = null
       action?.()
     }, scaledPause)
-  }
-
-  function applyGeminiPlaybackRate(audio, rate) {
-    const clampedRate = clampNeuralSpeechRate(rate)
-    if ('preservesPitch' in audio) {
-      audio.preservesPitch = true
-    }
-    audio.defaultPlaybackRate = clampedRate
-    audio.playbackRate = clampedRate
   }
 
   function revokeBlobUrl(url) {
@@ -635,14 +569,14 @@ export function createSpeechController() {
     activeChunkIsFallbackBrowser = false
   }
 
-  function fetchNeuralChunk(chunks, index, options, activeSession, isGemini) {
+  function fetchNeuralChunk(chunks, index, options, activeSession) {
     if (prefetchedByIndex.has(index)) {
       return prefetchedByIndex.get(index)
     }
 
     const chunkItem = chunks[index]
     const chunkText = getSpeechChunkText(chunkItem)
-    if (!isGemini && !containsTamilText(chunkText)) {
+    if (!containsTamilText(chunkText)) {
       const skippedEntry = {
         abortController: null,
         url: null,
@@ -661,17 +595,11 @@ export function createSpeechController() {
 
     entry.promise = (async () => {
       try {
-        const requestBody = isGemini
-          ? {
-              text: chunkText,
-              voice: options.voiceId,
-              speed: 1.0,
-            }
-          : {
-              text: chunkText,
-              voice: parseLocalNeuralVoiceSpeaker(options.voiceId),
-              speed: clampNeuralSpeechRate(options.rate),
-            }
+        const requestBody = {
+          text: chunkText,
+          voice: parseLocalNeuralVoiceSpeaker(options.voiceId),
+          speed: clampNeuralSpeechRate(options.rate),
+        }
 
         const response = await fetch('/api/tts/speak', {
           method: 'POST',
@@ -689,12 +617,7 @@ export function createSpeechController() {
         }
 
         if (!response.ok) {
-          let detail =
-            isGemini && response.status === 429
-              ? GEMINI_RATE_LIMIT_FALLBACK_MESSAGE
-              : isGemini
-                ? `Gemini TTS failed (HTTP ${response.status}).`
-                : `Local neural TTS failed (HTTP ${response.status}).`
+          let detail = `Local neural TTS failed (HTTP ${response.status}).`
           try {
             const rawErrorText = await response.text()
             if (rawErrorText) {
@@ -738,9 +661,7 @@ export function createSpeechController() {
           !contentType.includes('audio') &&
           !contentType.includes('octet-stream')
         ) {
-          const detail = isGemini
-            ? `Gemini TTS returned unexpected content type (${contentType}).`
-            : `Local neural TTS returned unexpected content type (${contentType}).`
+          const detail = `Local neural TTS returned unexpected content type (${contentType}).`
           console.error('[TTS] /api/tts/speak unexpected content type:', {
             voice: requestBody.voice,
             contentType,
@@ -772,14 +693,9 @@ export function createSpeechController() {
           return { kind: 'aborted' }
         }
         const message =
-          error?.message ||
-          (isGemini
-            ? 'Unable to reach Gemini TTS backend endpoint.'
-            : 'Unable to reach local Tamil neural TTS server.')
+          error?.message || 'Unable to reach local Tamil neural TTS server.'
         console.error('[TTS] /api/tts/speak request failed:', {
-          voice: isGemini
-            ? options.voiceId
-            : parseLocalNeuralVoiceSpeaker(options.voiceId),
+          voice: parseLocalNeuralVoiceSpeaker(options.voiceId),
           error,
         })
         return {
@@ -846,14 +762,7 @@ export function createSpeechController() {
     window.speechSynthesis.speak(utterance)
   }
 
-  function playNeuralChunkAt(
-    chunks,
-    index,
-    options,
-    callbacks,
-    activeSession,
-    isGemini,
-  ) {
+  function playNeuralChunkAt(chunks, index, options, callbacks, activeSession) {
     if (activeSession !== sessionId) {
       return
     }
@@ -868,22 +777,12 @@ export function createSpeechController() {
 
     const chunkItem = chunks[index]
     const chunkText = getSpeechChunkText(chunkItem)
-    const advanceAfterChunk = (nextIsGemini = isGemini) => {
+    const advanceAfterChunk = () => {
       const nextFn = () =>
-        playNeuralChunkAt(
-          chunks,
-          index + 1,
-          options,
-          callbacks,
-          activeSession,
-          nextIsGemini,
-        )
+        playNeuralChunkAt(chunks, index + 1, options, callbacks, activeSession)
       if (index + 1 >= chunks.length) {
         nextFn()
         return
-      }
-      if (nextIsGemini) {
-        fetchNeuralChunk(chunks, index + 1, options, activeSession, true)
       }
       scheduleNextAfterPause(
         chunkItem,
@@ -894,33 +793,25 @@ export function createSpeechController() {
     }
     callbacks.onChunkChange?.(index, chunks.length)
 
-    // For offline indic-tiny, prefetch chunk index + 1 right away.
-    // For Gemini 3.8, defer prefetch until near the end of playback (or during pause) to avoid burst 429s.
+    // Prefetch chunk index + 1 while chunk index plays or falls back to browser speech.
     const prefetchNext = () => {
       if (
-        !isGemini &&
         index + 1 < chunks.length &&
         containsTamilText(getSpeechChunkText(chunks[index + 1]))
       ) {
-        fetchNeuralChunk(chunks, index + 1, options, activeSession, false)
+        fetchNeuralChunk(chunks, index + 1, options, activeSession)
       }
     }
 
-    if (!isGemini && !containsTamilText(chunkText)) {
+    if (!containsTamilText(chunkText)) {
       prefetchNext()
       speakFallbackBrowserChunk(chunkText, options, activeSession, () => {
-        advanceAfterChunk(false)
+        advanceAfterChunk()
       })
       return
     }
 
-    const entry = fetchNeuralChunk(
-      chunks,
-      index,
-      options,
-      activeSession,
-      isGemini,
-    )
+    const entry = fetchNeuralChunk(chunks, index, options, activeSession)
     prefetchNext()
 
     entry.promise.then((result) => {
@@ -936,19 +827,12 @@ export function createSpeechController() {
       prefetchedByIndex.delete(index)
 
       if (result.kind === 'empty') {
-        if (!isGemini && /[A-Za-z0-9]/.test(chunkText)) {
+        if (/[A-Za-z0-9]/.test(chunkText)) {
           speakFallbackBrowserChunk(chunkText, options, activeSession, () => {
-            advanceAfterChunk(false)
+            advanceAfterChunk()
           })
         } else {
-          playNeuralChunkAt(
-            chunks,
-            index + 1,
-            options,
-            callbacks,
-            activeSession,
-            isGemini,
-          )
+          playNeuralChunkAt(chunks, index + 1, options, callbacks, activeSession)
         }
         return
       }
@@ -969,11 +853,6 @@ export function createSpeechController() {
       activeAudioUrl = audioUrl
       activeChunkIsFallbackBrowser = false
 
-      if (isGemini) {
-        applyGeminiPlaybackRate(audio, activeOptions?.rate ?? options.rate)
-      }
-
-      let triggeredGeminiPrefetch = false
       const releaseCurrentAudio = () => {
         audio.onended = null
         audio.onerror = null
@@ -987,32 +866,12 @@ export function createSpeechController() {
         revokeBlobUrl(audioUrl)
       }
 
-      if (isGemini && index + 1 < chunks.length) {
-        audio.ontimeupdate = () => {
-          if (
-            triggeredGeminiPrefetch ||
-            activeSession !== sessionId ||
-            status !== 'playing'
-          ) {
-            return
-          }
-          const remaining =
-            Number.isFinite(audio.duration) && audio.duration > 0
-              ? audio.duration - audio.currentTime
-              : Infinity
-          if (remaining <= GEMINI_PREFETCH_LEAD_SECONDS) {
-            triggeredGeminiPrefetch = true
-            fetchNeuralChunk(chunks, index + 1, options, activeSession, true)
-          }
-        }
-      }
-
       audio.onended = () => {
         releaseCurrentAudio()
         if (activeSession !== sessionId) {
           return
         }
-        advanceAfterChunk(isGemini)
+        advanceAfterChunk()
       }
 
       audio.onerror = () => {
@@ -1031,9 +890,7 @@ export function createSpeechController() {
         activeCallbacks = null
         status = 'idle'
         callbacks.onError?.(
-          isGemini
-            ? `Gemini TTS audio playback failed${mediaError?.message ? `: ${mediaError.message}` : '.'}`
-            : `Local neural audio playback failed${mediaError?.message ? `: ${mediaError.message}` : '.'}`,
+          `Local neural audio playback failed${mediaError?.message ? `: ${mediaError.message}` : '.'}`,
         )
       }
 
@@ -1054,10 +911,7 @@ export function createSpeechController() {
             activeCallbacks = null
             status = 'idle'
             callbacks.onError?.(
-              error?.message ||
-                (isGemini
-                  ? 'Unable to start Gemini TTS audio playback.'
-                  : 'Unable to start local neural audio playback.'),
+              error?.message || 'Unable to start local neural audio playback.',
             )
           })
         }
@@ -1146,10 +1000,8 @@ export function createSpeechController() {
     },
 
     start(chunks, options = {}, callbacks = {}) {
-      const useGemini = isGeminiTtsVoiceId(options.voiceId)
       const useLocalNeural = isLocalNeuralVoiceId(options.voiceId)
-      const useBackend = useGemini || useLocalNeural
-      if (!useBackend && !isSpeechSupported()) {
+      if (!useLocalNeural && !isSpeechSupported()) {
         callbacks.onError?.(
           'Read Aloud is not supported in this browser.',
         )
@@ -1180,33 +1032,18 @@ export function createSpeechController() {
       activeCallbacks = callbacks
       status = 'playing'
 
-      if (useBackend) {
-        activeBackendMode = useGemini ? 'gemini' : 'neural'
+      if (useLocalNeural) {
+        activeBackendMode = 'neural'
         playNeuralChunkAt(
           chunks,
           startIndex,
           activeOptions,
           callbacks,
           currentSession,
-          useGemini,
         )
       } else {
         activeBackendMode = 'browser'
         speakChunkAt(chunks, startIndex, activeOptions, callbacks, currentSession)
-      }
-      return true
-    },
-
-    setLiveRate(nextRate) {
-      if (activeBackendMode !== 'gemini' || status === 'idle') {
-        return false
-      }
-      const clampedRate = clampNeuralSpeechRate(nextRate)
-      if (activeOptions) {
-        activeOptions.rate = clampedRate
-      }
-      if (activeAudio) {
-        applyGeminiPlaybackRate(activeAudio, clampedRate)
       }
       return true
     },
@@ -1217,10 +1054,7 @@ export function createSpeechController() {
       }
       status = 'paused'
       clearPendingPause()
-      if (
-        (activeBackendMode === 'neural' || activeBackendMode === 'gemini') &&
-        !activeChunkIsFallbackBrowser
-      ) {
+      if (activeBackendMode === 'neural' && !activeChunkIsFallbackBrowser) {
         activeAudio?.pause()
         return
       }
@@ -1240,12 +1074,8 @@ export function createSpeechController() {
         action()
         return
       }
-      if (
-        (activeBackendMode === 'neural' || activeBackendMode === 'gemini') &&
-        !activeChunkIsFallbackBrowser
-      ) {
+      if (activeBackendMode === 'neural' && !activeChunkIsFallbackBrowser) {
         const resumeSession = sessionId
-        const isGemini = activeBackendMode === 'gemini'
         const playResult = activeAudio?.play()
         if (playResult && typeof playResult.catch === 'function') {
           playResult.catch((error) => {
@@ -1260,9 +1090,7 @@ export function createSpeechController() {
             status = 'idle'
             onError?.(
               error?.message ||
-                (isGemini
-                  ? 'Unable to resume Gemini TTS audio playback.'
-                  : 'Unable to resume local neural audio playback.'),
+                'Unable to resume local neural audio playback.',
             )
           })
         }

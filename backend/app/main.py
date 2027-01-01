@@ -9,16 +9,16 @@ from typing import Literal
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel
 
-from . import gemini_tts_service, proofread_service, tts_service
+from . import proofread_service, tts_service
 
 STORAGE_DIR = Path(__file__).resolve().parent.parent / "storage"
-MAX_TTS_TEXT_LENGTH = 3000
+MAX_TTS_TEXT_LENGTH = 2000
 MAX_PROOFREAD_TEXT_LENGTH = 12000
 _UVICORN_LOGGER = logging.getLogger("uvicorn.error")
 
 
 class SpeakRequest(BaseModel):
-    """Request payload for offline Tamil neural or online Gemini 3.8 TTS synthesis."""
+    """Request payload for offline Tamil neural speech synthesis."""
 
     text: str
     voice: str = "female"
@@ -58,13 +58,13 @@ async def health_check() -> dict[str, str]:
 
 @app.get("/api/tts/status")
 async def tts_status() -> dict:
-    """Return availability and voice metadata for local and Gemini 3.8 neural TTS."""
+    """Return availability and voice metadata for local offline Indic Tiny Tamil TTS."""
     return tts_service.get_status()
 
 
 @app.post("/api/tts/speak")
 async def tts_speak(payload: SpeakRequest) -> Response:
-    """Synthesize a speech chunk into 16-bit PCM WAV bytes."""
+    """Synthesize a Tamil speech chunk into 16-bit PCM WAV bytes."""
     cleaned_text = payload.text.strip()
     if not cleaned_text:
         raise HTTPException(status_code=400, detail="Text must not be empty.")
@@ -75,59 +75,37 @@ async def tts_speak(payload: SpeakRequest) -> Response:
         )
 
     requested_voice = payload.voice.strip()
-    if gemini_tts_service.is_gemini_voice_id(requested_voice):
-        available, error = gemini_tts_service.is_available()
-        if not available:
-            raise HTTPException(
-                status_code=503,
-                detail=error or "GEMINI_API_KEY is not configured.",
-            )
-        try:
-            wav_bytes = await asyncio.to_thread(
-                gemini_tts_service.synthesize_wav_bytes,
-                cleaned_text,
-                requested_voice,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except gemini_tts_service.GeminiTtsConfigError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except gemini_tts_service.GeminiTtsRateLimitError as exc:
-            raise HTTPException(status_code=429, detail=str(exc)) from exc
-        except gemini_tts_service.GeminiTtsUpstreamError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-    else:
-        local_voice_map = {
-            "female": "female",
-            "male": "male",
-            "indic-tiny:female": "female",
-            "indic-tiny:male": "male",
-        }
-        speaker = local_voice_map.get(requested_voice)
-        if speaker is None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unsupported voice '{requested_voice}'.",
-            )
+    local_voice_map = {
+        "female": "female",
+        "male": "male",
+        "indic-tiny:female": "female",
+        "indic-tiny:male": "male",
+    }
+    speaker = local_voice_map.get(requested_voice)
+    if speaker is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported voice '{requested_voice}'.",
+        )
 
-        available, error = tts_service.is_available()
-        if not available:
-            raise HTTPException(
-                status_code=503,
-                detail=error or "Local Tamil neural TTS model is unavailable.",
-            )
+    available, error = tts_service.is_available()
+    if not available:
+        raise HTTPException(
+            status_code=503,
+            detail=error or "Local Tamil neural TTS model is unavailable.",
+        )
 
-        try:
-            wav_bytes = await asyncio.to_thread(
-                tts_service.synthesize_wav_bytes,
-                cleaned_text,
-                speaker,
-                payload.speed,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+    try:
+        wav_bytes = await asyncio.to_thread(
+            tts_service.synthesize_wav_bytes,
+            cleaned_text,
+            speaker,
+            payload.speed,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     if not wav_bytes:
         return Response(status_code=204)

@@ -10,8 +10,6 @@ import wave
 from pathlib import Path
 from typing import Literal
 
-from . import gemini_tts_service
-
 MODEL_DIR = Path(__file__).resolve().parent.parent / "models" / "indic-tiny-tts-tamil"
 ENGINE_NAME = "indic-tiny-tts-tamil"
 REQUIRED_MODEL_FILES = (
@@ -22,14 +20,14 @@ REQUIRED_MODEL_FILES = (
 )
 TTS_VOICES = (
     {
-        "id": "indic-tiny:female",
-        "label": "Indic Tiny Tamil · Female (Offline Neural)",
+        "id": "indic-tiny:male",
+        "label": "Indic Tiny Tamil · Male (Offline Neural)",
         "lang": "ta-IN",
         "group": "local_neural",
     },
     {
-        "id": "indic-tiny:male",
-        "label": "Indic Tiny Tamil · Male (Offline Neural)",
+        "id": "indic-tiny:female",
+        "label": "Indic Tiny Tamil · Female (Offline Neural)",
         "lang": "ta-IN",
         "group": "local_neural",
     },
@@ -69,30 +67,13 @@ def is_available() -> tuple[bool, str | None]:
 
 
 def get_status() -> dict:
-    """Return combined availability and voice metadata for local and cloud neural TTS."""
+    """Return availability and voice metadata for local offline Indic Tiny Tamil TTS."""
     local_available, local_error = is_available()
-    gemini_available, gemini_error = gemini_tts_service.is_available()
-
-    voices: list[dict] = []
-    if local_available:
-        voices.extend(TTS_VOICES)
-    if gemini_available:
-        voices.extend(gemini_tts_service.get_available_voices())
-
-    available = local_available or gemini_available
-    engine = (
-        ENGINE_NAME
-        if local_available
-        else gemini_tts_service.ENGINE_NAME
-        if gemini_available
-        else ENGINE_NAME
-    )
-    error = None if available else (local_error or gemini_error)
     return {
-        "available": available,
-        "engine": engine,
-        "voices": voices,
-        "error": error,
+        "available": local_available,
+        "engine": ENGINE_NAME,
+        "voices": list(TTS_VOICES) if local_available else [],
+        "error": local_error,
     }
 
 
